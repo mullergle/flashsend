@@ -1029,31 +1029,36 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
 
 /* =====================================================
    OPEN NEW ACCOUNT (Max 2 per user)
-   Body: { account_name, password }
+   Body: { account_type: "savings" | "current", password }
+   account_name defaults to "Savings" or "Current".
 ===================================================== */
 
 app.post("/api/accounts/open", authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
-    const { account_name, password } = req.body || {};
+    const { account_name, account_type, password } = req.body || {};
 
-    const cleanName = String(account_name || "").trim();
     const cleanPassword = String(password || "");
+    const requestedType = String(account_type || "").trim().toLowerCase();
 
-    if (!cleanName) {
-      return res.status(400).json({ success: false, message: "Account name is required" });
-    }
-    if (cleanName.length > 40) {
-      return res.status(400).json({ success: false, message: "Account name must be 40 characters or less" });
+    if (!["savings", "current"].includes(requestedType)) {
+      return res.status(400).json({ success: false, message: "Account type must be savings or current" });
     }
     if (!cleanPassword) {
       return res.status(400).json({ success: false, message: "Password is required to confirm" });
     }
 
+    const defaultName = requestedType === "savings" ? "Savings" : "Current";
+    const cleanName = String(account_name || "").trim() || defaultName;
+
+    if (cleanName.length > 40) {
+      return res.status(400).json({ success: false, message: "Account name must be 40 characters or less" });
+    }
+
     // 1. Enforce 2-account limit
     const { data: existingAccounts, error: countError } = await supabase
       .from("accounts")
-      .select("id")
+      .select("id, account_type")
       .eq("user_id", userId);
 
     if (countError) {
@@ -1061,15 +1066,26 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to verify account limit" });
     }
 
-    const currentCount = (existingAccounts || []).length;
-    if (currentCount >= MAX_ACCOUNTS_PER_USER) {
+    const currentAccounts = existingAccounts || [];
+    if (currentAccounts.length >= MAX_ACCOUNTS_PER_USER) {
       return res.status(403).json({
         success: false,
-        message: `You can only have ${MAX_ACCOUNTS_PER_USER} accounts. You already have ${currentCount}.`
+        message: `You can only have ${MAX_ACCOUNTS_PER_USER} accounts. You already have ${currentAccounts.length}.`
       });
     }
 
-    // 2. Re-verify the user's password via Supabase auth
+    // 2. Prevent duplicate account types
+    const alreadyHasType = currentAccounts.some(
+      a => String(a.account_type || "").toLowerCase() === requestedType
+    );
+    if (alreadyHasType) {
+      return res.status(400).json({
+        success: false,
+        message: `You already have a ${requestedType} account.`
+      });
+    }
+
+    // 3. Re-verify the user's password via Supabase auth
     const email = req.user.email;
     if (!email) {
       return res.status(400).json({ success: false, message: "Unable to confirm your identity" });
@@ -1096,17 +1112,17 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(401).json({ success: false, message: "Incorrect password. Account not created." });
     }
 
-    // 3. Generate account number
+    // 4. Generate account number
     const accountNumber = await generateAccountNumber();
 
-    // 4. Insert the account (try with account_name, fall back if column missing)
+    // 5. Insert the account (try with account_name, fall back if column missing)
     let newAccount = null;
     let insertError = null;
 
     const baseRow = {
       user_id: userId,
       account_number: accountNumber,
-      account_type: "custom",
+      account_type: requestedType,
       currency: "USD",
       status: "active"
     };
@@ -1136,7 +1152,7 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to open account", error: insertError?.message });
     }
 
-    // 5. Create the balance row (0.00)
+    // 6. Create the balance row (0.00)
     const { error: balanceError } = await supabase
       .from("account_balances")
       .insert({ account_id: newAccount.id, available_balance: 0, ledger_balance: 0 });
@@ -1146,19 +1162,19 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to initialize account balance" });
     }
 
-    // 6. Notify
+    // 7. Notify
     try {
       await supabase.from("notifications").insert({
         user_id: userId,
         title: "New Account Opened",
-        message: `Your new account "${cleanName}" (•••• ${String(accountNumber).slice(-4)}) is ready.`,
+        message: `Your new ${defaultName} account (•••• ${String(accountNumber).slice(-4)}) is ready.`,
         type: "account"
       });
     } catch (e) { console.error(e); }
 
     return res.status(201).json({
       success: true,
-      message: "Account opened successfully",
+      message: `${defaultName} account opened successfully`,
       account: {
         ...newAccount,
         account_balances: [{ available_balance: 0, ledger_balance: 0 }]
