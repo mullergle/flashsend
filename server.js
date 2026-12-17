@@ -514,7 +514,7 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message });
     }
 
-    // Create the ONE default checking account ("Venture X")
+    // Create the ONE default checking account
     const accountNumber = await generateAccountNumber();
     const { data: account, error: accountError } = await supabase
       .from("accounts")
@@ -522,6 +522,7 @@ app.post("/api/auth/register", async (req, res) => {
         user_id: createdUserId,
         account_number: accountNumber,
         account_type: "checking",
+        account_name: "Checking",
         currency: cleanCurrency,
         status: "active"
       })
