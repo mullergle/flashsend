@@ -10,9 +10,8 @@ const app = express();
 const resend = new Resend(process.env.RESEND_API_KEY);
 
 const CODE_EXPIRY = 10 * 60 * 1000;
-
-// Email sending toggle
 const SEND_TRANSFER_OTP_EMAIL = true;
+const MAX_ACCOUNTS_PER_USER = 2;
 
 /* =====================================================
    CONFIG
@@ -452,7 +451,7 @@ app.put(["/admin/support/messages/:userId/read", "/api/admin/support/messages/:u
 });
 
 /* =====================================================
-   REGISTER
+   REGISTER — creates ONE checking account only
 ===================================================== */
 
 app.post("/api/auth/register", async (req, res) => {
@@ -515,6 +514,7 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message });
     }
 
+    // Create the ONE default checking account ("Venture X")
     const accountNumber = await generateAccountNumber();
     const { data: account, error: accountError } = await supabase
       .from("accounts")
@@ -541,24 +541,7 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to create account balance", error: balanceError.message });
     }
 
-    // Create default Savings ("Savor") account for dashboard compatibility
-    const savingsNumber = await generateAccountNumber();
-    const { data: savingsAcc } = await supabase.from("accounts").insert({
-      user_id: createdUserId,
-      account_number: savingsNumber,
-      account_type: "savings",
-      currency: cleanCurrency,
-      status: "active"
-    }).select().single();
-
-    if (savingsAcc) {
-      await supabase.from("account_balances").insert({
-        account_id: savingsAcc.id,
-        available_balance: 0,
-        ledger_balance: 0
-      });
-    }
-
+    // Debit card
     try {
       const cardDetails = generateCardDetails();
       const { error: cardError } = await supabase.from("cards").insert({
@@ -742,7 +725,8 @@ app.get("/api/auth/me", authenticate, async (req, res) => {
       address,
       accounts: accountListWithBalances,
       cards,
-      balances: { checking: checkingBalance, savings: savingsBalance, card: cardBalance }
+      balances: { checking: checkingBalance, savings: savingsBalance, card: cardBalance },
+      account_limit: MAX_ACCOUNTS_PER_USER
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load user" });
@@ -750,10 +734,9 @@ app.get("/api/auth/me", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   FTD PIN SETUP & VERIFICATION (Used by Pay Bills)
+   FTD PIN SETUP & VERIFICATION
 ===================================================== */
 
-// Set 4-digit FTD PIN (stored hashed)
 app.post("/api/ftd/set-pin", authenticate, async (req, res) => {
   try {
     const { pin } = req.body || {};
@@ -770,7 +753,6 @@ app.post("/api/ftd/set-pin", authenticate, async (req, res) => {
   }
 });
 
-// Verify FTD PIN
 app.post("/api/ftd/verify-pin", authenticate, async (req, res) => {
   try {
     const { pin } = req.body || {};
@@ -958,8 +940,7 @@ app.post("/api/savings/transfer", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   ACCOUNT-TO-ACCOUNT INTERNAL TRANSFER (Dashboard Model)
-   Supports checking <-> savings / card <-> checking etc.
+   ACCOUNT-TO-ACCOUNT INTERNAL TRANSFER
 ===================================================== */
 
 app.post("/api/accounts/transfer", authenticate, async (req, res) => {
@@ -972,7 +953,6 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
     if (from_account_id === to_account_id) return res.status(400).json({ success: false, message: "Source and destination must be different" });
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Enter a valid transfer amount" });
 
-    // Load both accounts and verify ownership
     const { data: accounts, error: accErr } = await supabase
       .from("accounts")
       .select("*")
@@ -1012,7 +992,6 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
     await supabase.from("account_balances").update({ available_balance: newFrom, ledger_balance: newFrom }).eq("account_id", fromAcc.id);
     await supabase.from("account_balances").update({ available_balance: newTo, ledger_balance: newTo }).eq("account_id", toAcc.id);
 
-    // Log transfer transaction
     await supabase.from("transactions").insert({
       user_id: userId,
       account_id: fromAcc.id,
@@ -1020,12 +999,11 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
       amount: transferAmount,
       type: "Internal Transfer",
       direction: "out",
-      description: memo || `Transfer to ${toAcc.account_type} •••• ${String(toAcc.account_number).slice(-4)}`,
+      description: memo || `Transfer to ${toAcc.account_name || toAcc.account_type} •••• ${String(toAcc.account_number).slice(-4)}`,
       status: "completed",
       reference
     });
 
-    // Notify
     try {
       await supabase.from("notifications").insert({
         user_id: userId,
@@ -1049,7 +1027,150 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   PAY BILLS — Requires 4-digit FTD PIN authorization
+   OPEN NEW ACCOUNT (Max 2 per user)
+   Body: { account_name, password }
+===================================================== */
+
+app.post("/api/accounts/open", authenticate, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { account_name, password } = req.body || {};
+
+    const cleanName = String(account_name || "").trim();
+    const cleanPassword = String(password || "");
+
+    if (!cleanName) {
+      return res.status(400).json({ success: false, message: "Account name is required" });
+    }
+    if (cleanName.length > 40) {
+      return res.status(400).json({ success: false, message: "Account name must be 40 characters or less" });
+    }
+    if (!cleanPassword) {
+      return res.status(400).json({ success: false, message: "Password is required to confirm" });
+    }
+
+    // 1. Enforce 2-account limit
+    const { data: existingAccounts, error: countError } = await supabase
+      .from("accounts")
+      .select("id")
+      .eq("user_id", userId);
+
+    if (countError) {
+      console.error("ACCOUNT COUNT ERROR:", countError);
+      return res.status(500).json({ success: false, message: "Unable to verify account limit" });
+    }
+
+    const currentCount = (existingAccounts || []).length;
+    if (currentCount >= MAX_ACCOUNTS_PER_USER) {
+      return res.status(403).json({
+        success: false,
+        message: `You can only have ${MAX_ACCOUNTS_PER_USER} accounts. You already have ${currentCount}.`
+      });
+    }
+
+    // 2. Re-verify the user's password via Supabase auth
+    const email = req.user.email;
+    if (!email) {
+      return res.status(400).json({ success: false, message: "Unable to confirm your identity" });
+    }
+
+    const authClient = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_ANON_KEY,
+      {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false
+        }
+      }
+    );
+
+    const { data: signInData, error: signInError } = await authClient.auth.signInWithPassword({
+      email,
+      password: cleanPassword
+    });
+
+    if (signInError || !signInData?.user) {
+      return res.status(401).json({ success: false, message: "Incorrect password. Account not created." });
+    }
+
+    // 3. Generate account number
+    const accountNumber = await generateAccountNumber();
+
+    // 4. Insert the account (try with account_name, fall back if column missing)
+    let newAccount = null;
+    let insertError = null;
+
+    const baseRow = {
+      user_id: userId,
+      account_number: accountNumber,
+      account_type: "custom",
+      currency: "USD",
+      status: "active"
+    };
+
+    {
+      const { data, error } = await supabase
+        .from("accounts")
+        .insert({ ...baseRow, account_name: cleanName })
+        .select()
+        .single();
+      newAccount = data;
+      insertError = error;
+    }
+
+    if (insertError && /account_name/i.test(insertError.message || "")) {
+      const { data, error } = await supabase
+        .from("accounts")
+        .insert(baseRow)
+        .select()
+        .single();
+      newAccount = data;
+      insertError = error;
+    }
+
+    if (insertError || !newAccount) {
+      console.error("OPEN ACCOUNT INSERT ERROR:", insertError);
+      return res.status(500).json({ success: false, message: "Unable to open account", error: insertError?.message });
+    }
+
+    // 5. Create the balance row (0.00)
+    const { error: balanceError } = await supabase
+      .from("account_balances")
+      .insert({ account_id: newAccount.id, available_balance: 0, ledger_balance: 0 });
+
+    if (balanceError) {
+      await supabase.from("accounts").delete().eq("id", newAccount.id).eq("user_id", userId);
+      return res.status(500).json({ success: false, message: "Unable to initialize account balance" });
+    }
+
+    // 6. Notify
+    try {
+      await supabase.from("notifications").insert({
+        user_id: userId,
+        title: "New Account Opened",
+        message: `Your new account "${cleanName}" (•••• ${String(accountNumber).slice(-4)}) is ready.`,
+        type: "account"
+      });
+    } catch (e) { console.error(e); }
+
+    return res.status(201).json({
+      success: true,
+      message: "Account opened successfully",
+      account: {
+        ...newAccount,
+        account_balances: [{ available_balance: 0, ledger_balance: 0 }]
+      }
+    });
+  } catch (error) {
+    console.error("OPEN ACCOUNT ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to open account" });
+  }
+});
+
+/* =====================================================
+   PAY BILLS — Requires 4-digit FTD PIN
 ===================================================== */
 
 app.post("/api/bills/pay", authenticate, async (req, res) => {
@@ -1062,7 +1183,6 @@ app.post("/api/bills/pay", authenticate, async (req, res) => {
     if (!Number.isFinite(billAmount) || billAmount <= 0) return res.status(400).json({ success: false, message: "Enter a valid bill amount" });
     if (!/^\d{4}$/.test(String(ftd_pin || ""))) return res.status(400).json({ success: false, message: "A valid 4-digit FTD PIN is required" });
 
-    // Verify FTD PIN
     const { data: profile } = await supabase.from("profiles").select("ftd_pin_hash").eq("id", userId).maybeSingle();
     if (!profile || !profile.ftd_pin_hash) {
       return res.status(400).json({ success: false, message: "No FTD PIN is set. Please set your FTD PIN before paying bills." });
@@ -1072,7 +1192,6 @@ app.post("/api/bills/pay", authenticate, async (req, res) => {
       return res.status(401).json({ success: false, message: "Incorrect FTD PIN. Authorization denied." });
     }
 
-    // Verify account ownership + balance
     const { data: account } = await supabase.from("accounts").select("*").eq("id", account_id).eq("user_id", userId).maybeSingle();
     if (!account) return res.status(404).json({ success: false, message: "Account not found" });
     if (isSuspendedValue(account.status)) return res.status(403).json({ success: false, message: "Account suspended. Contact support." });
@@ -1211,7 +1330,7 @@ app.post("/api/deposits/check", authenticate, async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: `Deposited ${formatMoneyServer(depositAmount)} into ${account.account_type}`,
+      message: `Deposited ${formatMoneyServer(depositAmount)} into ${account.account_name || account.account_type}`,
       reference,
       new_balance: newBalance
     });
@@ -1265,37 +1384,26 @@ app.get("/api/statements", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   REWARDS & BENEFITS
+   REWARDS & BENEFITS — real values only
 ===================================================== */
 
 app.get("/api/rewards", authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
     const { data: profile } = await supabase.from("profiles").select("rewards_cash").eq("id", userId).maybeSingle();
-    const rewardsCash = Number(profile?.rewards_cash ?? 60.80);
+    const rewardsCash = Number(profile?.rewards_cash ?? 0);
 
     return res.json({
       success: true,
       rewards_cash: rewardsCash,
       auto_redeem_threshold: 25.00,
       categories: [
-        { id: "travel", name: "Travel", rate: 5, earned: 34.20, max: 50, progress: 68 },
-        { id: "dining", name: "Dining", rate: 3, earned: 14.10, max: 30, progress: 47 },
-        { id: "entertainment", name: "Entertainment", rate: 2, earned: 12.50, max: 20, progress: 62 }
+        { id: "travel", name: "Travel", rate: 5, earned: 0, max: 50, progress: 0 },
+        { id: "dining", name: "Dining", rate: 3, earned: 0, max: 30, progress: 0 },
+        { id: "entertainment", name: "Entertainment", rate: 2, earned: 0, max: 20, progress: 0 }
       ],
-      offer: {
-        title: "Welcome bonus: $150 cash",
-        description: "Spend $500 in your first 3 months to earn your bonus.",
-        spent: 180,
-        target: 500,
-        bonus: 150
-      },
-      recent_activity: [
-        { merchant: "Skyline Air", category: "Travel", date: "Oct 28", amount: 18.40 },
-        { merchant: "Harbor Bistro", category: "Dining", date: "Oct 26", amount: 3.15 },
-        { merchant: "StreamPlus", category: "Entertainment", date: "Oct 24", amount: 0.32 },
-        { merchant: "Cash redemption", category: "Statement credit", date: "Oct 18", amount: -25.00 }
-      ]
+      offer: null,
+      recent_activity: []
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load rewards" });
@@ -1306,7 +1414,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
     const { data: profile } = await supabase.from("profiles").select("rewards_cash").eq("id", userId).maybeSingle();
-    const rewardsCash = Number(profile?.rewards_cash ?? 60.80);
+    const rewardsCash = Number(profile?.rewards_cash ?? 0);
 
     if (rewardsCash < 1) return res.status(400).json({ success: false, message: "No rewards cash available to redeem" });
 
@@ -1339,21 +1447,42 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CREDIT SCORE
+   CREDIT SCORE — real value only (no fallback 780)
 ===================================================== */
 
 app.get("/api/credit-score", authenticate, async (req, res) => {
   try {
-    const { data: profile } = await supabase.from("profiles").select("credit_score, credit_score_updated_at").eq("id", req.user.id).maybeSingle();
-    const score = Number(profile?.credit_score ?? 780);
-    const status = score >= 750 ? "Very Good" : score >= 700 ? "Good" : score >= 650 ? "Fair" : "Needs Improvement";
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("credit_score, credit_score_updated_at")
+      .eq("id", req.user.id)
+      .maybeSingle();
+
+    if (!profile || profile.credit_score === null || profile.credit_score === undefined) {
+      return res.json({
+        success: true,
+        score: null,
+        status: "Not available",
+        updated_at: null,
+        details: "Your credit score will appear here once available."
+      });
+    }
+
+    const score = Number(profile.credit_score);
+    const status =
+      score >= 750 ? "Very Good" :
+      score >= 700 ? "Good" :
+      score >= 650 ? "Fair" : "Needs Improvement";
 
     return res.json({
       success: true,
       score,
       status,
-      updated_at: profile?.credit_score_updated_at || "Oct 31, 2018",
-      details: "Your score is in the Very Good range. Keep credit utilization under 30% and make on-time payments to maintain or improve your score."
+      updated_at: profile.credit_score_updated_at || null,
+      details:
+        score >= 750
+          ? "Your score is in the Very Good range. Keep credit utilization under 30% and make on-time payments."
+          : "Keep credit utilization under 30% and make on-time payments to improve your score."
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load credit score" });
@@ -1380,7 +1509,7 @@ app.post("/api/cards/virtual", authenticate, async (req, res) => {
         expiry_year: cardDetails.expiry_year,
         cvv: cardDetails.cvv,
         brand: "Visa",
-        account_label: account.account_type
+        account_label: account.account_name || account.account_type
       }
     });
   } catch (error) {
@@ -1413,7 +1542,7 @@ app.get("/api/accounts", authenticate, async (req, res) => {
       account_balances: balanceMap.has(account.id) ? [balanceMap.get(account.id)] : []
     }));
 
-    return res.json({ success: true, accounts: result });
+    return res.json({ success: true, accounts: result, account_limit: MAX_ACCOUNTS_PER_USER });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load accounts" });
   }
@@ -1477,19 +1606,10 @@ app.get("/api/transactions", authenticate, async (req, res) => {
   }
 });
 
-// Upcoming scheduled transactions for dashboard account model
+// Upcoming scheduled transactions — real data only (currently none)
 app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
   try {
-    const upcoming = [
-      { merchant: "Electric Utility Co.", note: "Auto-pay • Oct 30", amount: -142.50 },
-      { merchant: "Rent Payment", note: "Scheduled • Nov 1", amount: -1850.00 },
-      { merchant: "Direct Deposit", note: "Payroll • Nov 1", amount: 3420.00 },
-      { merchant: "StreamPlus Subscription", note: "Recurring • Nov 3", amount: -14.99 },
-      { merchant: "Auto Insurance", note: "Scheduled • Nov 5", amount: -128.00 },
-      { merchant: "Mobile Phone Bill", note: "Auto-pay • Nov 7", amount: -75.00 },
-      { merchant: "Gym Membership", note: "Recurring • Nov 10", amount: -39.99 }
-    ];
-    return res.json({ success: true, count: upcoming.length, upcoming });
+    return res.json({ success: true, count: 0, upcoming: [] });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load upcoming transactions" });
   }
@@ -1723,7 +1843,7 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CARDS - ISSUE NEW CARD (Custom Request)
+   CARDS - ISSUE NEW CARD
 ===================================================== */
 
 app.post("/api/cards/issue", authenticate, async (req, res) => {
