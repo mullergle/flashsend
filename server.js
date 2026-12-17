@@ -11,8 +11,7 @@ const resend = new Resend(process.env.RESEND_API_KEY);
 
 const CODE_EXPIRY = 10 * 60 * 1000;
 const SEND_TRANSFER_OTP_EMAIL = true;
-const MAX_ACCOUNTS_PER_USER = 2;
-
+const MAX_ACCOUNTS_PER_USER = 3;
 /* =====================================================
    CONFIG
 ===================================================== */
