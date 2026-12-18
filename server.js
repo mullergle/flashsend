@@ -931,7 +931,7 @@ app.post("/api/savings/send-pin-otp", authenticate, async (req, res) => {
     if (SEND_TRANSFER_OTP_EMAIL) {
       try {
         await resend.emails.send({
-          from: "CredMarkOne <onboarding@resend.dev>"
+          from: "CredMarkOne <onboarding@resend.dev>",
           to: req.user.email,
           subject: "CredMarkOne — PIN Change Code",
           html: `
@@ -2043,11 +2043,10 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   IMF CODE VALIDATION — per-user first, then global
+   IMF CODE VALIDATION — GLOBAL (same for all users)
 ===================================================== */
 app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
   try {
-    const userId = req.user.id;
     const { code } = req.body || {};
     const submitted = String(code || "").trim();
 
@@ -2055,32 +2054,14 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid 6-digit IMF code." });
     }
 
-    // Do NOT rotate before checking — rotation could overwrite the admin's manual code.
+    await ensureGlobalVerificationCodes();
 
-    // 1. Per-user IMF row
-    let { data: row } = await supabase
+    const { data: row } = await supabase
       .from("verification_codes")
-      .select("code, user_id")
+      .select("code")
       .eq("code_type", "imf")
-      .eq("user_id", userId)
+      .is("user_id", null)
       .maybeSingle();
-
-    // 2. Fallback to global row
-    if (!row) {
-      const { data: globalRow } = await supabase
-        .from("verification_codes")
-        .select("code, user_id")
-        .eq("code_type", "imf")
-        .is("user_id", null)
-        .maybeSingle();
-      row = globalRow;
-    }
-
-    // 3. Memory fallback
-    if (!row) {
-      const mem = memoryCodes[memKey(userId, "imf")] || memoryCodes[memKey(null, "imf")];
-      if (mem) row = { code: mem.code };
-    }
 
     if (!row || !row.code) {
       return res.status(400).json({ success: false, message: "IMF code is not configured. Contact support." });
@@ -3021,8 +3002,6 @@ function generateVerificationCode() {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-/* Ensure the three global rows exist (user_id = null). Only INSERT if missing;
-   never overwrite an admin-saved code automatically. */
 async function ensureGlobalVerificationCodes() {
   try {
     for (const type of CODE_TYPES) {
@@ -3058,7 +3037,6 @@ async function ensureGlobalVerificationCodes() {
 
 ensureGlobalVerificationCodes();
 
-/* GET — always returns the global codes (ignores ?user_id=) */
 app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
     await ensureGlobalVerificationCodes();
@@ -3100,7 +3078,6 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
   }
 });
 
-/* POST — saves global codes (ignores ?user_id=) */
 app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
     const {
@@ -3138,7 +3115,6 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
 
     if (updates.length) await Promise.all(updates);
 
-    // Insert any missing global rows so a save always "sticks"
     await ensureGlobalVerificationCodes();
 
     const { data: rows } = await supabase
