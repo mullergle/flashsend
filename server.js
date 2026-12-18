@@ -2447,8 +2447,11 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
 const CODE_TYPES = ["imf", "tax", "cot"];
 
+// In-memory fallback so codes are never null
+let memoryCodes = {};
+
 function generateVerificationCode() {
-  return String(crypto.randomInt(100000, 1000000)); // 6 digits
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 async function rotateVerificationCodesIfNeeded() {
@@ -2457,7 +2460,10 @@ async function rotateVerificationCodesIfNeeded() {
       .from("verification_codes")
       .select("id, code_type, code, require_verification, generated_at");
 
-    if (error) { console.error("VC ROTATE SELECT ERROR:", error); return; }
+    if (error) {
+      console.error("VC ROTATE SELECT ERROR:", error);
+      return;
+    }
 
     const now = Date.now();
     const expired = (rows || []).filter(r => {
@@ -2465,33 +2471,45 @@ async function rotateVerificationCodesIfNeeded() {
       return !r.code || !Number.isFinite(t) || now - t >= CODE_ROTATION_MS;
     });
 
-    // If a row is missing entirely, create it
     const existingTypes = new Set((rows || []).map(r => r.code_type));
     const missing = CODE_TYPES.filter(t => !existingTypes.has(t));
 
     for (const type of missing) {
+      const newCode = generateVerificationCode();
       await supabase.from("verification_codes").insert({
         code_type: type,
-        code: generateVerificationCode(),
+        code: newCode,
         require_verification: false,
         generated_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       });
+      memoryCodes[type] = { code: newCode, generatedAt: now };
     }
 
     for (const row of expired) {
+      const newCode = generateVerificationCode();
       await supabase.from("verification_codes").update({
-        code: generateVerificationCode(),
+        code: newCode,
         generated_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       }).eq("id", row.id);
+      memoryCodes[row.code_type] = { code: newCode, generatedAt: now };
+    }
+
+    // Also seed memory for valid rows
+    for (const row of (rows || [])) {
+      if (!memoryCodes[row.code_type]) {
+        memoryCodes[row.code_type] = {
+          code: row.code,
+          generatedAt: new Date(row.generated_at).getTime()
+        };
+      }
     }
   } catch (e) {
     console.error("VC ROTATE EXCEPTION:", e);
   }
 }
 
-// Run once on boot and every minute thereafter
 rotateVerificationCodesIfNeeded();
 setInterval(rotateVerificationCodesIfNeeded, 60 * 1000);
 
@@ -2503,7 +2521,27 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
       .from("verification_codes")
       .select("code_type, code, require_verification, generated_at, updated_at");
 
-    if (error) return res.status(500).json({ success: false, message: "Unable to load verification codes", error: error.message });
+    if (error) {
+      console.error("VC GET ERROR:", error);
+      // fall back to memory
+      const codes = {};
+      CODE_TYPES.forEach(t => {
+        const mem = memoryCodes[t] || { code: generateVerificationCode(), generatedAt: Date.now() };
+        memoryCodes[t] = mem;
+        codes[t] = { code: mem.code, requireVerification: false, generatedAt: mem.generatedAt };
+      });
+      const nextRotationAt = Math.min(...CODE_TYPES.map(t => codes[t].generatedAt + CODE_ROTATION_MS));
+      return res.json({
+        success: true,
+        codes,
+        nextRotationAt,
+        rotationMs: CODE_ROTATION_MS,
+        repositories: CODE_TYPES.map(t => ({
+          label: t === "imf" ? "IMF Code" : t === "tax" ? "Tax Code" : "COT Code",
+          code: codes[t].code
+        }))
+      });
+    }
 
     const map = {};
     (rows || []).forEach(r => { map[r.code_type] = r; });
@@ -2511,10 +2549,17 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
     const codes = {};
     CODE_TYPES.forEach(t => {
       const r = map[t] || {};
+      const code = r.code || memoryCodes[t]?.code || generateVerificationCode();
+      const generatedAt = r.generated_at
+        ? new Date(r.generated_at).getTime()
+        : (memoryCodes[t]?.generatedAt || Date.now());
+
+      memoryCodes[t] = { code, generatedAt };
+
       codes[t] = {
-        code: r.code || null,
+        code,
         requireVerification: !!r.require_verification,
-        generatedAt: r.generated_at ? new Date(r.generated_at).getTime() : Date.now()
+        generatedAt
       };
     });
 
@@ -2533,6 +2578,7 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
       }))
     });
   } catch (error) {
+    console.error("VC GET EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to load verification codes" });
   }
 });
@@ -2556,7 +2602,8 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
       if (typeof requireVal === "boolean") patch.require_verification = requireVal;
       if (manualCode && /^\d{4,8}$/.test(String(manualCode).trim())) {
         patch.code = String(manualCode).trim();
-        patch.generated_at = nowIso; // manual override resets the 2h timer
+        patch.generated_at = nowIso;
+        memoryCodes[type] = { code: patch.code, generatedAt: Date.now() };
       }
       if (Object.keys(patch).length > 1) {
         updates.push(
@@ -2571,7 +2618,6 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
 
     if (updates.length) await Promise.all(updates);
 
-    // Re-read and rotate if a manual override just happened
     await rotateVerificationCodesIfNeeded();
 
     const { data: rows } = await supabase
@@ -2580,8 +2626,11 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
 
     const map = {};
     (rows || []).forEach(r => { map[r.code_type] = r; });
+
     const nextRotationAt = Math.min(
-      ...CODE_TYPES.map(t => new Date(map[t]?.generated_at || Date.now()).getTime() + CODE_ROTATION_MS)
+      ...CODE_TYPES.map(t =>
+        new Date(map[t]?.generated_at || memoryCodes[t]?.generatedAt || Date.now()).getTime() + CODE_ROTATION_MS
+      )
     );
 
     return res.json({
