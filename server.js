@@ -2441,6 +2441,48 @@ async function handleAdminDeposit(req, res) {
 
     if (!targetAccount) return res.status(404).json({ success: false, message: `${type} account not found for this user` });
 
+    // 💰 UPDATE THE ACTUAL ACCOUNT BALANCE
+    const { data: existingBalance } = await supabase
+      .from("account_balances")
+      .select("*")
+      .eq("account_id", targetAccount.id)
+      .maybeSingle();
+
+    const currentBalance = Number(existingBalance?.available_balance || 0);
+    const currentLedger = Number(existingBalance?.ledger_balance || 0);
+    const newBalance = Number((currentBalance + depositAmount).toFixed(2));
+    const newLedger = Number((currentLedger + depositAmount).toFixed(2));
+
+    if (existingBalance) {
+      const { error: balUpdateError } = await supabase
+        .from("account_balances")
+        .update({
+          available_balance: newBalance,
+          ledger_balance: newLedger,
+          updated_at: new Date().toISOString()
+        })
+        .eq("account_id", targetAccount.id);
+
+      if (balUpdateError) {
+        console.error("DEPOSIT BALANCE UPDATE ERROR:", balUpdateError);
+        return res.status(500).json({ success: false, message: "Unable to update account balance: " + balUpdateError.message });
+      }
+    } else {
+      const { error: balInsertError } = await supabase
+        .from("account_balances")
+        .insert({
+          account_id: targetAccount.id,
+          available_balance: newBalance,
+          ledger_balance: newLedger
+        });
+
+      if (balInsertError) {
+        console.error("DEPOSIT BALANCE INSERT ERROR:", balInsertError);
+        return res.status(500).json({ success: false, message: "Unable to create account balance: " + balInsertError.message });
+      }
+    }
+
+    // Record transaction
     const reference = String(clientReference || "").trim() || generateReference("DEP");
 
     const transactionRow = {
@@ -2478,7 +2520,13 @@ async function handleAdminDeposit(req, res) {
           });
         } catch (e) {}
 
-        return res.status(201).json({ success: true, message: "Deposit recorded successfully", reference: reference, transaction: retryTx });
+        return res.status(201).json({
+          success: true,
+          message: "Deposit recorded successfully",
+          reference: reference,
+          new_balance: newBalance,
+          transaction: retryTx
+        });
       }
       return res.status(500).json({ success: false, message: "Unable to save deposit receipt: " + txError.message, error: txError.message });
     }
@@ -2492,14 +2540,18 @@ async function handleAdminDeposit(req, res) {
       });
     } catch (notifyError) { console.error("ADMIN DEPOSIT NOTIFICATION ERROR:", notifyError); }
 
-    return res.status(201).json({ success: true, message: "Deposit recorded successfully", reference: reference, transaction: savedTransaction });
+    return res.status(201).json({
+      success: true,
+      message: "Deposit recorded successfully",
+      reference: reference,
+      new_balance: newBalance,
+      transaction: savedTransaction
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to process deposit", error: error.message });
   }
 }
 
-app.post("/api/admin/users/:id/deposits", authenticateAdmin, handleAdminDeposit);
-app.post("/api/admin/users/:id/transactions", authenticateAdmin, handleAdminDeposit);
 
 /* =====================================================
    PROFILE PHOTO — CUSTOMERS CANNOT CHANGE IT
