@@ -243,7 +243,6 @@ async function creditExternalTransferCashback(userId, transferAmount) {
 async function creditNewAccountBonus(userId) {
   const BONUS = 12.92;
 
-  // Check if user already got this bonus before
   const { data: existing } = await supabase
     .from("rewards_activity")
     .select("id")
@@ -462,6 +461,7 @@ app.get(["/admin/users", "/api/admin/users"], authenticateAdmin, async (req, res
         surname: profile.surname || "",
         email: authUser?.email || profile.email || "No email",
         phone: profile.phone || "",
+        currency: profile.currency || "USD",
         avatar_url: avatarMap.get(profile.id) || null,
         balance,
         account,
@@ -1113,9 +1113,6 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
 
 /* =====================================================
    OPEN NEW ACCOUNT (Max 2 per user)
-   Body: { account_type: "savings" | "current", password }
-   account_name defaults to "Savings" or "Current".
-   Credits $12.92 new account bonus on success.
 ===================================================== */
 
 app.post("/api/accounts/open", authenticate, async (req, res) => {
@@ -1241,7 +1238,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to initialize account balance" });
     }
 
-    // 💰 $12.92 new account bonus
     const bonusEarned = await creditNewAccountBonus(userId);
 
     try {
@@ -1968,7 +1964,6 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
     const { data: updatedTransfer } = await supabase.from("transfers").update({ status: "completed" }).eq("id", transfer_id).select().single();
 
-    // 💰 5% cash back if external transfer >= $1,000
     const rewardEarned = await creditExternalTransferCashback(req.user.id, transfer.amount);
 
     return res.status(200).json({
@@ -2552,6 +2547,9 @@ async function handleAdminDeposit(req, res) {
   }
 }
 
+// ✅ ROUTE REGISTRATIONS (RESTORED)
+app.post("/api/admin/users/:id/deposits", authenticateAdmin, handleAdminDeposit);
+app.post("/api/admin/users/:id/transactions", authenticateAdmin, handleAdminDeposit);
 
 /* =====================================================
    PROFILE PHOTO — CUSTOMERS CANNOT CHANGE IT
@@ -2630,13 +2628,12 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 
 /* =====================================================
    VERIFICATION CODES (per-user, auto-rotating every 2h)
-   Accessible to any authenticated user
 ===================================================== */
 
-const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
+const CODE_ROTATION_MS = 2 * 60 * 60 * 1000;
 const CODE_TYPES = ["imf", "tax", "cot"];
 
-let memoryCodes = {}; // key: `${userId}:${type}`
+let memoryCodes = {};
 
 function generateVerificationCode() {
   return String(crypto.randomInt(100000, 1000000));
@@ -2706,7 +2703,6 @@ async function rotateVerificationCodesIfNeeded(userId) {
   }
 }
 
-// Rotate global codes on boot + every minute
 rotateVerificationCodesIfNeeded(null);
 setInterval(() => rotateVerificationCodesIfNeeded(null), 60 * 1000);
 
