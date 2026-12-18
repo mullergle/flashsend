@@ -2044,6 +2044,62 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   }
 });
 
+
+/* =====================================================
+   IMF CODE VALIDATION (matches admin dashboard code)
+===================================================== */
+app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { code } = req.body || {};
+    const submitted = String(code || "").trim();
+
+    if (!/^\d{4,8}$/.test(submitted)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid IMF code." });
+    }
+
+    // Rotate first so the code we compare against is always current
+    await rotateVerificationCodesIfNeeded(userId);
+
+    // Per-user IMF code takes priority, then fall back to global admin IMF code
+    let { data: row } = await supabase
+      .from("verification_codes")
+      .select("code, user_id")
+      .eq("code_type", "imf")
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (!row) {
+      const { data: globalRow } = await supabase
+        .from("verification_codes")
+        .select("code, user_id")
+        .eq("code_type", "imf")
+        .is("user_id", null)
+        .maybeSingle();
+      row = globalRow;
+    }
+
+    // Memory fallback (in case DB write lagged)
+    if (!row) {
+      const mem = memoryCodes[memKey(userId, "imf")] || memoryCodes[memKey(null, "imf")];
+      if (mem) row = { code: mem.code };
+    }
+
+    if (!row || !row.code) {
+      return res.status(400).json({ success: false, message: "IMF code is not configured. Contact support." });
+    }
+
+    if (submitted !== String(row.code)) {
+      return res.status(403).json({ success: false, message: "Incorrect IMF code. Please try again." });
+    }
+
+    return res.json({ success: true, valid: true, message: "IMF code verified" });
+  } catch (error) {
+    console.error("VERIFY IMF ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to verify IMF code" });
+  }
+});
+
 /* =====================================================
    TRANSFERS (External with OTP + Source Account Selection)
 ===================================================== */
