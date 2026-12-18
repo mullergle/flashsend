@@ -1791,8 +1791,15 @@ app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   BENEFICIARIES (Full CRUD + Bank Details)
+   BENEFICIARIES (Full CRUD + Duplicate Prevention)
 ===================================================== */
+
+function normalizeBeneficiaryKey(b) {
+  const bank = String(b.bank_name || "").trim().toLowerCase();
+  const acct = String(b.account_number || b.account_identifier || "").trim().toLowerCase();
+  const name = String(b.account_name || b.name || "").trim().toLowerCase();
+  return { bank, acct, name };
+}
 
 app.get("/api/beneficiaries", authenticate, async (req, res) => {
   try {
@@ -1834,6 +1841,78 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
         success: false,
         message: "Recipient name, bank name, and account number are required"
       });
+    }
+
+    // Check for duplicate beneficiary (same user + same bank + same account number, or same name + account)
+    const { data: existingList, error: existingErr } = await supabase
+      .from("beneficiaries")
+      .select("*")
+      .eq("user_id", req.user.id);
+
+    if (!existingErr && Array.isArray(existingList)) {
+      const incomingKey = {
+        bank: bankName.toLowerCase(),
+        acct: accountNumber.toLowerCase(),
+        name: recipientName.toLowerCase()
+      };
+
+      const duplicate = existingList.find(b => {
+        const k = normalizeBeneficiaryKey(b);
+        const sameAcctAndBank = k.bank === incomingKey.bank && k.acct === incomingKey.acct;
+        const sameAcctAndName = k.acct === incomingKey.acct && k.name === incomingKey.name;
+        return sameAcctAndBank || sameAcctAndName;
+      });
+
+      if (duplicate) {
+        // Update existing instead of creating a duplicate
+        const updates = {
+          name: recipientName,
+          account_name: recipientName,
+          bank_name: bankName,
+          account_identifier: accountNumber,
+          account_number: accountNumber,
+          swift_code: swift || duplicate.swift_code || null,
+          routing_number: routing || duplicate.routing_number || null
+        };
+
+        let updated = null;
+        let updateErr = null;
+        {
+          const r = await supabase
+            .from("beneficiaries")
+            .update(updates)
+            .eq("id", duplicate.id)
+            .eq("user_id", req.user.id)
+            .select()
+            .maybeSingle();
+          updated = r.data;
+          updateErr = r.error;
+        }
+
+        if (updateErr && /column|schema/i.test(updateErr.message || "")) {
+          const basicUpdates = {
+            name: recipientName,
+            bank_name: bankName,
+            account_identifier: accountNumber,
+            account_type: account_type || duplicate.account_type || "checking"
+          };
+          const r2 = await supabase
+            .from("beneficiaries")
+            .update(basicUpdates)
+            .eq("id", duplicate.id)
+            .eq("user_id", req.user.id)
+            .select()
+            .maybeSingle();
+          updated = r2.data;
+        }
+
+        return res.status(200).json({
+          success: true,
+          already_exists: true,
+          message: "Beneficiary already exists — updated instead of saving twice",
+          beneficiary: updated || duplicate
+        });
+      }
     }
 
     let finalCurrency = currency;
@@ -1989,7 +2068,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     const transferAmount = Number(amount);
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid transfer amount" });
 
-    // Get user's accounts
     const { data: userAccounts, error: accountsError } = await supabase
       .from("accounts")
       .select("*")
@@ -1999,13 +2077,11 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       return res.status(404).json({ success: false, message: "No accounts found for this user" });
     }
 
-    // Determine source account: explicit from_account_id or auto-find one with sufficient funds
     let account = null;
     if (from_account_id) {
       account = userAccounts.find(a => a.id === from_account_id);
       if (!account) return res.status(404).json({ success: false, message: "Selected source account not found" });
     } else {
-      // First try checking account if it has funds
       const checkingAcc = userAccounts.find(a => String(a.account_type || "").toLowerCase() === "checking");
       if (checkingAcc) {
         const { data: chkBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", checkingAcc.id).maybeSingle();
@@ -2013,7 +2089,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
           account = checkingAcc;
         }
       }
-      // Otherwise pick whichever account has enough funds
       if (!account) {
         for (const candidate of userAccounts) {
           const { data: cBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", candidate.id).maybeSingle();
@@ -2023,7 +2098,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
           }
         }
       }
-      // Fallback to checking even if insufficient (so we return a clean insufficient funds error)
       if (!account) {
         account = checkingAcc || userAccounts[0];
       }
@@ -2175,7 +2249,6 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
 
     const now = new Date().toISOString();
 
-    // Use the sender_account_id saved on the transfer, fallback to checking
     let senderAcc = null;
     if (transfer.sender_account_id) {
       const { data: acc } = await supabase.from("accounts").select("id, account_name, account_type").eq("id", transfer.sender_account_id).eq("user_id", req.user.id).maybeSingle();
