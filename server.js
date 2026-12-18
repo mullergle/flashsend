@@ -242,6 +242,17 @@ async function creditExternalTransferCashback(userId, transferAmount) {
 
 async function creditNewAccountBonus(userId) {
   const BONUS = 12.92;
+
+  // Check if user already got this bonus before
+  const { data: existing } = await supabase
+    .from("rewards_activity")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("title", "New Account Bonus")
+    .limit(1);
+
+  if (existing && existing.length > 0) return 0;
+
   return await addRewardsCash(
     userId,
     BONUS,
