@@ -2580,7 +2580,7 @@ app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) =>
     const map = {};
     (rows || []).forEach(r => { map[r.code_type] = r; });
     const nextRotationAt = Math.min(
-      ...CODE_TYPES.map(t => new Date(map[t]?.generated_at || Date.now()).getTime bo() + CODE_ROTATION_MS)
+      ...CODE_TYPES.map(t => new Date(map[t]?.generated_at || Date.now()).getTime() + CODE_ROTATION_MS)
     );
 
     return res.json({
