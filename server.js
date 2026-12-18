@@ -2238,7 +2238,7 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     if (SEND_TRANSFER_OTP_EMAIL) {
       try {
         await resend.emails.send({
-          from: "CredMarkOne <noreply@credmarkone.com>",
+          from: "CredMarkOne <onboarding@resend.dev>",
           to: req.user.email,
           subject: "CredMarkOne Transfer Verification",
           html: `<div style="font-family:Arial,sans-serif;line-height:1.6;"><h2>CredMarkOne</h2><p>Your transfer verification code is:</p><div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${verificationCode}</div><p>This code expires in 10 minutes.</p><p>If you did not request this transfer, please contact CredMarkOne Support immediately.</p></div>`
