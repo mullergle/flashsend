@@ -2440,7 +2440,8 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   ADMIN — VERIFICATION CODES (auto-rotating every 2h)
+   VERIFICATION CODES (auto-rotating every 2h)
+   Accessible to any authenticated user
 ===================================================== */
 
 const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -2494,7 +2495,7 @@ async function rotateVerificationCodesIfNeeded() {
 rotateVerificationCodesIfNeeded();
 setInterval(rotateVerificationCodesIfNeeded, 60 * 1000);
 
-app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
     await rotateVerificationCodesIfNeeded();
 
@@ -2536,7 +2537,7 @@ app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => 
   }
 });
 
-app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
     const {
       imf_require_verification,
