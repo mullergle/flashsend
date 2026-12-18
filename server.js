@@ -931,7 +931,7 @@ app.post("/api/savings/send-pin-otp", authenticate, async (req, res) => {
     if (SEND_TRANSFER_OTP_EMAIL) {
       try {
         await resend.emails.send({
-          from: "CredMarkOne <noreply@credmarkone.com>",
+          from: "CredMarkOne <onboarding@resend.dev>"
           to: req.user.email,
           subject: "CredMarkOne — PIN Change Code",
           html: `
