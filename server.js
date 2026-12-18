@@ -87,6 +87,35 @@ function formatMoneyServer(amount) {
   }
 }
 
+function formatMoneyForCurrency(amount, currencyCode = "USD") {
+  const n = Number(amount);
+  const safe = Number.isFinite(n) ? n : 0;
+  const code = String(currencyCode || "USD").trim().toUpperCase();
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    }).format(safe);
+  } catch (e) {
+    return `${code} ${safe.toFixed(2)}`;
+  }
+}
+
+async function getUserCurrency(userId) {
+  try {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("currency")
+      .eq("id", userId)
+      .maybeSingle();
+    return String(profile?.currency || "USD").trim().toUpperCase();
+  } catch (e) {
+    return "USD";
+  }
+}
+
 function isAdminValue(value) {
   if (value === true || value === 1 || value === "1") return true;
   return String(value || "").trim().toLowerCase() === "true";
@@ -1112,7 +1141,7 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   OPEN NEW ACCOUNT (Max 2 per user)
+   OPEN NEW ACCOUNT (Max 3 per user)
 ===================================================== */
 
 app.post("/api/accounts/open", authenticate, async (req, res) => {
@@ -1192,6 +1221,7 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
     }
 
     const accountNumber = await generateAccountNumber();
+    const userCurrency = await getUserCurrency(userId);
 
     let newAccount = null;
     let insertError = null;
@@ -1200,7 +1230,7 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       user_id: userId,
       account_number: accountNumber,
       account_type: requestedType,
-      currency: "USD",
+      currency: userCurrency,
       status: "active"
     };
 
@@ -1244,14 +1274,14 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       await supabase.from("notifications").insert({
         user_id: userId,
         title: "New Account Opened",
-        message: `Your new ${defaultName} account (•••• ${String(accountNumber).slice(-4)}) is ready. You also earned a ${formatMoneyServer(bonusEarned)} cash bonus!`,
+        message: `Your new ${defaultName} account (•••• ${String(accountNumber).slice(-4)}) is ready. You also earned a ${formatMoneyForCurrency(bonusEarned, userCurrency)} cash bonus!`,
         type: "account"
       });
     } catch (e) { console.error(e); }
 
     return res.status(201).json({
       success: true,
-      message: `${defaultName} account opened successfully. You earned ${formatMoneyServer(bonusEarned)} cash bonus!`,
+      message: `${defaultName} account opened successfully. You earned ${formatMoneyForCurrency(bonusEarned, userCurrency)} cash bonus!`,
       bonus_earned: bonusEarned,
       account: {
         ...newAccount,
@@ -1593,7 +1623,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CREDIT SCORE — real value only (no fallback 780)
+   CREDIT SCORE — real value only
 ===================================================== */
 
 app.get("/api/credit-score", authenticate, async (req, res) => {
@@ -1761,12 +1791,17 @@ app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   BENEFICIARIES
+   BENEFICIARIES (Full CRUD + Bank Details)
 ===================================================== */
 
 app.get("/api/beneficiaries", authenticate, async (req, res) => {
   try {
-    const { data, error } = await supabase.from("beneficiaries").select("*").eq("user_id", req.user.id).order("created_at", { ascending: false });
+    const { data, error } = await supabase
+      .from("beneficiaries")
+      .select("*")
+      .eq("user_id", req.user.id)
+      .order("created_at", { ascending: false });
+
     if (error) return res.status(500).json({ success: false, message: error.message });
     return res.json({ success: true, beneficiaries: data || [] });
   } catch (error) {
@@ -1776,27 +1811,153 @@ app.get("/api/beneficiaries", authenticate, async (req, res) => {
 
 app.post("/api/beneficiaries", authenticate, async (req, res) => {
   try {
-    const { name, bank_name, account_identifier, account_type } = req.body || {};
-    if (!name || !bank_name || !account_identifier) return res.status(400).json({ success: false, message: "Required beneficiary information is missing" });
+    const {
+      name,
+      account_name,
+      bank_name,
+      account_number,
+      account_identifier,
+      swift_code,
+      routing_number,
+      account_type,
+      currency
+    } = req.body || {};
 
-    const { data, error } = await supabase.from("beneficiaries").insert({
+    const recipientName = String(name || account_name || "").trim();
+    const bankName = String(bank_name || "").trim();
+    const accountNumber = String(account_number || account_identifier || "").trim();
+    const swift = String(swift_code || "").trim().toUpperCase();
+    const routing = String(routing_number || "").trim();
+
+    if (!recipientName || !bankName || !accountNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Recipient name, bank name, and account number are required"
+      });
+    }
+
+    let finalCurrency = currency;
+    if (!finalCurrency) {
+      finalCurrency = await getUserCurrency(req.user.id);
+    }
+
+    const payload = {
       user_id: req.user.id,
-      name: String(name).trim(),
-      bank_name: String(bank_name).trim(),
-      account_identifier: String(account_identifier).trim(),
-      account_type: account_type || "checking"
-    }).select().single();
+      name: recipientName,
+      bank_name: bankName,
+      account_identifier: accountNumber,
+      account_type: account_type || "checking",
+      currency: String(finalCurrency).toUpperCase(),
+      account_name: recipientName,
+      account_number: accountNumber,
+      swift_code: swift || null,
+      routing_number: routing || null
+    };
+
+    let { data, error } = await supabase.from("beneficiaries").insert(payload).select().single();
+
+    if (error && /column|schema/i.test(error.message || "")) {
+      const basicPayload = {
+        user_id: req.user.id,
+        name: recipientName,
+        bank_name: bankName,
+        account_identifier: accountNumber,
+        account_type: account_type || "checking"
+      };
+      const retry = await supabase.from("beneficiaries").insert(basicPayload).select().single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) return res.status(400).json({ success: false, message: error.message });
-    return res.status(201).json({ success: true, message: "Beneficiary added", beneficiary: data });
+
+    return res.status(201).json({
+      success: true,
+      message: "Beneficiary added successfully",
+      beneficiary: data
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to create beneficiary" });
   }
 });
 
+app.put("/api/beneficiaries/:id", authenticate, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      name,
+      account_name,
+      bank_name,
+      account_number,
+      account_identifier,
+      swift_code,
+      routing_number,
+      account_type
+    } = req.body || {};
+
+    const updates = {};
+    if (name || account_name) {
+      updates.name = String(name || account_name).trim();
+      updates.account_name = String(name || account_name).trim();
+    }
+    if (bank_name) updates.bank_name = String(bank_name).trim();
+    if (account_number || account_identifier) {
+      const acct = String(account_number || account_identifier).trim();
+      updates.account_identifier = acct;
+      updates.account_number = acct;
+    }
+    if (account_type) updates.account_type = account_type;
+    if (swift_code !== undefined) updates.swift_code = String(swift_code || "").trim().toUpperCase() || null;
+    if (routing_number !== undefined) updates.routing_number = String(routing_number || "").trim() || null;
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ success: false, message: "No fields to update" });
+    }
+
+    let { data, error } = await supabase
+      .from("beneficiaries")
+      .update(updates)
+      .eq("id", id)
+      .eq("user_id", req.user.id)
+      .select()
+      .maybeSingle();
+
+    if (error && /column|schema/i.test(error.message || "")) {
+      const basic = {
+        name: updates.name,
+        bank_name: updates.bank_name,
+        account_identifier: updates.account_identifier,
+        account_type: updates.account_type
+      };
+      Object.keys(basic).forEach(k => basic[k] === undefined && delete basic[k]);
+      const retry = await supabase
+        .from("beneficiaries")
+        .update(basic)
+        .eq("id", id)
+        .eq("user_id", req.user.id)
+        .select()
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
+
+    if (error) return res.status(400).json({ success: false, message: error.message });
+    if (!data) return res.status(404).json({ success: false, message: "Beneficiary not found" });
+
+    return res.json({ success: true, message: "Beneficiary updated", beneficiary: data });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to update beneficiary" });
+  }
+});
+
 app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   try {
-    const { error } = await supabase.from("beneficiaries").delete().eq("id", req.params.id).eq("user_id", req.user.id);
+    const { error } = await supabase
+      .from("beneficiaries")
+      .delete()
+      .eq("id", req.params.id)
+      .eq("user_id", req.user.id);
+
     if (error) return res.status(400).json({ success: false, message: error.message });
     return res.json({ success: true, message: "Beneficiary deleted" });
   } catch (error) {
@@ -1837,7 +1998,12 @@ app.post("/api/transfers", authenticate, async (req, res) => {
 
     const totalSentThisMonth = (monthlyTransfers || []).reduce((sum, tx) => sum + Number(tx.amount), 0);
     if (totalSentThisMonth + transferAmount > TRANSFER_LIMIT) {
-      return res.status(400).json({ success: false, message: `Transfer limit exceeded. You have $${(TRANSFER_LIMIT - totalSentThisMonth).toLocaleString()} remaining for this month.` });
+      const remaining = TRANSFER_LIMIT - totalSentThisMonth;
+      const userCurrency = account.currency || (await getUserCurrency(req.user.id));
+      return res.status(400).json({
+        success: false,
+        message: `Transfer limit exceeded. You have ${formatMoneyForCurrency(remaining, userCurrency)} remaining for this month.`
+      });
     }
 
     const reference = generateReference("TRF");
@@ -2029,9 +2195,13 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
 
     const currentBalance = Number(balance.available_balance);
     const totalDeduction = depositAmount + cardFee;
+    const userCurrency = account.currency || (await getUserCurrency(userId));
 
     if (currentBalance < totalDeduction) {
-      return res.status(400).json({ success: false, message: `Insufficient funds. You need $${totalDeduction.toFixed(2)} (Deposit + Fee) to issue this card.` });
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient funds. You need ${formatMoneyForCurrency(totalDeduction, userCurrency)} (Deposit + Fee) to issue this card.`
+      });
     }
 
     const cardDetails = generateCardDetails();
@@ -2067,7 +2237,7 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
       amount: totalDeduction,
       type: "Card Issuance",
       direction: "out",
-      description: `Issuance of ${card_name || "New Card"} (Deposit: $${depositAmount.toFixed(2)}, Fee: $${cardFee.toFixed(2)})`,
+      description: `Issuance of ${card_name || "New Card"} (Deposit: ${formatMoneyForCurrency(depositAmount, userCurrency)}, Fee: ${formatMoneyForCurrency(cardFee, userCurrency)})`,
       status: "completed",
       reference: generateReference("CRD")
     });
@@ -2076,7 +2246,7 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
       await supabase.from("notifications").insert({
         user_id: userId,
         title: "New Card Issued",
-        message: `Your ${card_name || "new card"} has been successfully issued. $${depositAmount.toFixed(2)} has been loaded onto it.`,
+        message: `Your ${card_name || "new card"} has been successfully issued. ${formatMoneyForCurrency(depositAmount, userCurrency)} has been loaded onto it.`,
         type: "transaction"
       });
     } catch (notifError) { console.error("Notification error:", notifError); }
@@ -2436,7 +2606,6 @@ async function handleAdminDeposit(req, res) {
 
     if (!targetAccount) return res.status(404).json({ success: false, message: `${type} account not found for this user` });
 
-    // 💰 UPDATE THE ACTUAL ACCOUNT BALANCE
     const { data: existingBalance } = await supabase
       .from("account_balances")
       .select("*")
@@ -2477,7 +2646,6 @@ async function handleAdminDeposit(req, res) {
       }
     }
 
-    // Record transaction
     const reference = String(clientReference || "").trim() || generateReference("DEP");
 
     const transactionRow = {
@@ -2547,7 +2715,6 @@ async function handleAdminDeposit(req, res) {
   }
 }
 
-// ✅ ROUTE REGISTRATIONS (RESTORED)
 app.post("/api/admin/users/:id/deposits", authenticateAdmin, handleAdminDeposit);
 app.post("/api/admin/users/:id/transactions", authenticateAdmin, handleAdminDeposit);
 
