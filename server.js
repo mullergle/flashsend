@@ -1966,12 +1966,21 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   TRANSFERS (External with OTP)
+   TRANSFERS (External with OTP + Source Account Selection)
 ===================================================== */
 
 app.post("/api/transfers", authenticate, async (req, res) => {
   try {
-    const { recipient_name, recipient_bank_name, recipient_swift_code, recipient_routing_number, recipient_account_number, amount, description } = req.body || {};
+    const {
+      recipient_name,
+      recipient_bank_name,
+      recipient_swift_code,
+      recipient_routing_number,
+      recipient_account_number,
+      amount,
+      description,
+      from_account_id
+    } = req.body || {};
 
     if (!recipient_name || !recipient_bank_name || !recipient_swift_code || !recipient_routing_number || !recipient_account_number || amount === undefined || amount === null) {
       return res.status(400).json({ success: false, message: "All recipient banking details and amount are required" });
@@ -1980,20 +1989,79 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     const transferAmount = Number(amount);
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid transfer amount" });
 
-    const { data: account, error: accountError } = await supabase.from("accounts").select("*").eq("user_id", req.user.id).eq("account_type", "checking").in("status", ["active", "suspended"]).limit(1).maybeSingle();
-    if (accountError || !account) return res.status(404).json({ success: false, message: "Active checking account not found" });
-    if (account.status === "suspended") return res.status(403).json({ success: false, message: "Transfer failed, pls contact support service." });
+    // Get user's accounts
+    const { data: userAccounts, error: accountsError } = await supabase
+      .from("accounts")
+      .select("*")
+      .eq("user_id", req.user.id);
 
-    const { data: balance, error: balanceError } = await supabase.from("account_balances").select("*").eq("account_id", account.id).maybeSingle();
+    if (accountsError || !userAccounts || userAccounts.length === 0) {
+      return res.status(404).json({ success: false, message: "No accounts found for this user" });
+    }
+
+    // Determine source account: explicit from_account_id or auto-find one with sufficient funds
+    let account = null;
+    if (from_account_id) {
+      account = userAccounts.find(a => a.id === from_account_id);
+      if (!account) return res.status(404).json({ success: false, message: "Selected source account not found" });
+    } else {
+      // First try checking account if it has funds
+      const checkingAcc = userAccounts.find(a => String(a.account_type || "").toLowerCase() === "checking");
+      if (checkingAcc) {
+        const { data: chkBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", checkingAcc.id).maybeSingle();
+        if (Number(chkBal?.available_balance || 0) >= transferAmount) {
+          account = checkingAcc;
+        }
+      }
+      // Otherwise pick whichever account has enough funds
+      if (!account) {
+        for (const candidate of userAccounts) {
+          const { data: cBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", candidate.id).maybeSingle();
+          if (Number(cBal?.available_balance || 0) >= transferAmount) {
+            account = candidate;
+            break;
+          }
+        }
+      }
+      // Fallback to checking even if insufficient (so we return a clean insufficient funds error)
+      if (!account) {
+        account = checkingAcc || userAccounts[0];
+      }
+    }
+
+    if (isSuspendedValue(account.status)) {
+      return res.status(403).json({ success: false, message: "Transfer failed, pls contact support service." });
+    }
+
+    const { data: balance, error: balanceError } = await supabase
+      .from("account_balances")
+      .select("*")
+      .eq("account_id", account.id)
+      .maybeSingle();
+
     if (balanceError || !balance) return res.status(404).json({ success: false, message: "Account balance not found" });
-    if (Number(balance.available_balance) < transferAmount) return res.status(400).json({ success: false, message: "Insufficient funds" });
+
+    const availableBalance = Number(balance.available_balance || 0);
+    if (availableBalance < transferAmount) {
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient funds in ${account.account_name || account.account_type} account. Available: ${formatMoneyForCurrency(availableBalance, account.currency || "USD")}`
+      });
+    }
 
     const TRANSFER_LIMIT = 5000000;
     const now = new Date();
     const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0)).toISOString();
     const startOfNextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1, 0, 0, 0, 0)).toISOString();
 
-    const { data: monthlyTransfers, error: limitError } = await supabase.from("transfers").select("amount").eq("sender_user_id", req.user.id).eq("status", "completed").gte("created_at", startOfMonth).lt("created_at", startOfNextMonth);
+    const { data: monthlyTransfers, error: limitError } = await supabase
+      .from("transfers")
+      .select("amount")
+      .eq("sender_user_id", req.user.id)
+      .eq("status", "completed")
+      .gte("created_at", startOfMonth)
+      .lt("created_at", startOfNextMonth);
+
     if (limitError) return res.status(500).json({ success: false, message: "Unable to verify transfer limits." });
 
     const totalSentThisMonth = (monthlyTransfers || []).reduce((sum, tx) => sum + Number(tx.amount), 0);
@@ -2060,6 +2128,8 @@ app.post("/api/transfers", authenticate, async (req, res) => {
         amount: transfer.amount,
         currency: transfer.currency,
         status: transfer.status,
+        sender_account_id: account.id,
+        sender_account_label: account.account_name || account.account_type,
         description: transfer.description || `External transfer to ${transfer.recipient_bank_name} (${transfer.recipient_account_number})`,
         recipient_name: transfer.recipient_name,
         recipient_bank_name: transfer.recipient_bank_name,
@@ -2070,6 +2140,7 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       verification: { required: true, expires_at: expiresAt }
     });
   } catch (error) {
+    console.error("TRANSFER ERROR:", error);
     return res.status(500).json({ success: false, message: "Unable to process transfer" });
   }
 });
@@ -2104,11 +2175,30 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
 
     const now = new Date().toISOString();
 
-    const { data: senderAcc } = await supabase.from("accounts").select("id").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
+    // Use the sender_account_id saved on the transfer, fallback to checking
+    let senderAcc = null;
+    if (transfer.sender_account_id) {
+      const { data: acc } = await supabase.from("accounts").select("id, account_name, account_type").eq("id", transfer.sender_account_id).eq("user_id", req.user.id).maybeSingle();
+      senderAcc = acc;
+    }
+    if (!senderAcc) {
+      const { data: acc } = await supabase.from("accounts").select("id, account_name, account_type").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
+      senderAcc = acc;
+    }
+    if (!senderAcc) return res.status(404).json({ success: false, message: "Source account not found" });
+
     const { data: senderBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", senderAcc.id).maybeSingle();
+    const currentBal = Number(senderBal?.available_balance || 0);
+
+    if (currentBal < Number(transfer.amount)) {
+      return res.status(400).json({ success: false, message: "Insufficient funds to complete this transfer" });
+    }
+
+    const newBalance = Number((currentBal - Number(transfer.amount)).toFixed(2));
 
     await supabase.from("account_balances").update({
-      available_balance: Number(senderBal.available_balance) - Number(transfer.amount),
+      available_balance: newBalance,
+      ledger_balance: newBalance,
       updated_at: now
     }).eq("account_id", senderAcc.id);
 
@@ -2120,6 +2210,7 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       direction: "out",
       description: transfer.description || `External transfer to ${transfer.recipient_bank_name} (${transfer.recipient_account_number})`,
       status: "completed",
+      reference: transfer.reference,
       recipient_name: transfer.recipient_name,
       recipient_bank_name: transfer.recipient_bank_name,
       recipient_account_number: transfer.recipient_account_number,
@@ -2152,6 +2243,7 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       }
     });
   } catch (error) {
+    console.error("TRANSFER VERIFY ERROR:", error);
     return res.status(500).json({ success: false, message: "Unable to verify transfer" });
   }
 });
