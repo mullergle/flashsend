@@ -2440,6 +2440,161 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 });
 
 /* =====================================================
+   ADMIN — VERIFICATION CODES (auto-rotating every 2h)
+===================================================== */
+
+const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
+const CODE_TYPES = ["imf", "tax", "cot"];
+
+function generateVerificationCode() {
+  return String(crypto.randomInt(100000, 1000000)); // 6 digits
+}
+
+async function rotateVerificationCodesIfNeeded() {
+  try {
+    const { data: rows, error } = await supabase
+      .from("verification_codes")
+      .select("id, code_type, code, require_verification, generated_at");
+
+    if (error) { console.error("VC ROTATE SELECT ERROR:", error); return; }
+
+    const now = Date.now();
+    const expired = (rows || []).filter(r => {
+      const t = new Date(r.generated_at).getTime();
+      return !r.code || !Number.isFinite(t) || now - t >= CODE_ROTATION_MS;
+    });
+
+    // If a row is missing entirely, create it
+    const existingTypes = new Set((rows || []).map(r => r.code_type));
+    const missing = CODE_TYPES.filter(t => !existingTypes.has(t));
+
+    for (const type of missing) {
+      await supabase.from("verification_codes").insert({
+        code_type: type,
+        code: generateVerificationCode(),
+        require_verification: false,
+        generated_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      });
+    }
+
+    for (const row of expired) {
+      await supabase.from("verification_codes").update({
+        code: generateVerificationCode(),
+        generated_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      }).eq("id", row.id);
+    }
+  } catch (e) {
+    console.error("VC ROTATE EXCEPTION:", e);
+  }
+}
+
+// Run once on boot and every minute thereafter
+rotateVerificationCodesIfNeeded();
+setInterval(rotateVerificationCodesIfNeeded, 60 * 1000);
+
+app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    await rotateVerificationCodesIfNeeded();
+
+    const { data: rows, error } = await supabase
+      .from("verification_codes")
+      .select("code_type, code, require_verification, generated_at, updated_at");
+
+    if (error) return res.status(500).json({ success: false, message: "Unable to load verification codes", error: error.message });
+
+    const map = {};
+    (rows || []).forEach(r => { map[r.code_type] = r; });
+
+    const codes = {};
+    CODE_TYPES.forEach(t => {
+      const r = map[t] || {};
+      codes[t] = {
+        code: r.code || null,
+        requireVerification: !!r.require_verification,
+        generatedAt: r.generated_at ? new Date(r.generated_at).getTime() : Date.now()
+      };
+    });
+
+    const nextRotationAt = Math.min(
+      ...CODE_TYPES.map(t => (codes[t].generatedAt || Date.now()) + CODE_ROTATION_MS)
+    );
+
+    return res.json({
+      success: true,
+      codes,
+      nextRotationAt,
+      rotationMs: CODE_ROTATION_MS,
+      repositories: CODE_TYPES.map(t => ({
+        label: t === "imf" ? "IMF Code" : t === "tax" ? "Tax Code" : "COT Code",
+        code: codes[t].code
+      }))
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to load verification codes" });
+  }
+});
+
+app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    const {
+      imf_require_verification,
+      tax_require_verification,
+      cot_require_verification,
+      imf_code,
+      tax_code,
+      cot_code
+    } = req.body || {};
+
+    const updates = [];
+    const nowIso = new Date().toISOString();
+
+    const buildUpdate = (type, requireVal, manualCode) => {
+      const patch = { updated_at: nowIso };
+      if (typeof requireVal === "boolean") patch.require_verification = requireVal;
+      if (manualCode && /^\d{4,8}$/.test(String(manualCode).trim())) {
+        patch.code = String(manualCode).trim();
+        patch.generated_at = nowIso; // manual override resets the 2h timer
+      }
+      if (Object.keys(patch).length > 1) {
+        updates.push(
+          supabase.from("verification_codes").update(patch).eq("code_type", type)
+        );
+      }
+    };
+
+    buildUpdate("imf", imf_require_verification, imf_code);
+    buildUpdate("tax", tax_require_verification, tax_code);
+    buildUpdate("cot", cot_require_verification, cot_code);
+
+    if (updates.length) await Promise.all(updates);
+
+    // Re-read and rotate if a manual override just happened
+    await rotateVerificationCodesIfNeeded();
+
+    const { data: rows } = await supabase
+      .from("verification_codes")
+      .select("code_type, code, require_verification, generated_at");
+
+    const map = {};
+    (rows || []).forEach(r => { map[r.code_type] = r; });
+    const nextRotationAt = Math.min(
+      ...CODE_TYPES.map(t => new Date(map[t]?.generated_at || Date.now()).getTime bo() + CODE_ROTATION_MS)
+    );
+
+    return res.json({
+      success: true,
+      message: "Verification settings saved",
+      nextRotationAt,
+      rotationMs: CODE_ROTATION_MS
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to save verification codes" });
+  }
+});
+
+/* =====================================================
    404 & ERROR HANDLER
 ===================================================== */
 
