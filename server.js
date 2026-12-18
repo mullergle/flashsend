@@ -1509,7 +1509,7 @@ app.get("/api/statements", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   REWARDS & BENEFITS — real values from rewards_activity
+   REWARDS & BENEFITS
 ===================================================== */
 
 app.get("/api/rewards", authenticate, async (req, res) => {
@@ -1623,7 +1623,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CREDIT SCORE — real value only
+   CREDIT SCORE
 ===================================================== */
 
 app.get("/api/credit-score", authenticate, async (req, res) => {
@@ -1791,7 +1791,7 @@ app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   BENEFICIARIES (Full CRUD + Duplicate Prevention)
+   BENEFICIARIES
 ===================================================== */
 
 function normalizeBeneficiaryKey(b) {
@@ -2079,7 +2079,9 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   TRANSFERS (External with OTP + Source Account Selection)
+   TRANSFERS (External with OTP)
+   - US banks: routing required, SWIFT optional
+   - Non-US banks: SWIFT required, routing optional
 ===================================================== */
 
 app.post("/api/transfers", authenticate, async (req, res) => {
@@ -2095,8 +2097,15 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       from_account_id
     } = req.body || {};
 
-    if (!recipient_name || !recipient_bank_name || !recipient_swift_code || !recipient_routing_number || !recipient_account_number || amount === undefined || amount === null) {
-      return res.status(400).json({ success: false, message: "All recipient banking details and amount are required" });
+    if (!recipient_name || !recipient_bank_name || !recipient_account_number || amount === undefined || amount === null) {
+      return res.status(400).json({ success: false, message: "Recipient name, bank, account number and amount are required" });
+    }
+
+    const cleanSwift = recipient_swift_code ? String(recipient_swift_code).trim().toUpperCase() : null;
+    const cleanRouting = recipient_routing_number ? String(recipient_routing_number).trim() : null;
+
+    if (!cleanSwift && !cleanRouting) {
+      return res.status(400).json({ success: false, message: "Either a SWIFT code or a routing number is required" });
     }
 
     const transferAmount = Number(amount);
@@ -2193,8 +2202,8 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       description: description || "",
       recipient_name: String(recipient_name).trim(),
       recipient_bank_name: String(recipient_bank_name).trim(),
-      recipient_swift_code: String(recipient_swift_code).trim().toUpperCase(),
-      recipient_routing_number: String(recipient_routing_number).trim(),
+      recipient_swift_code: cleanSwift,
+      recipient_routing_number: cleanRouting,
       recipient_account_number: String(recipient_account_number).trim()
     }).select().single();
 
