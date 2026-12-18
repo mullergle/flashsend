@@ -12,6 +12,7 @@ const resend = new Resend(process.env.RESEND_API_KEY);
 const CODE_EXPIRY = 10 * 60 * 1000;
 const SEND_TRANSFER_OTP_EMAIL = true;
 const MAX_ACCOUNTS_PER_USER = 3;
+
 /* =====================================================
    CONFIG
 ===================================================== */
@@ -172,6 +173,81 @@ async function cleanupRegistration(userId, accountId = null) {
 
 function hashPin(pin) {
   return crypto.createHash("sha256").update(String(pin)).digest("hex");
+}
+
+/* =====================================================
+   REWARDS / CASH BACK HELPERS
+===================================================== */
+
+async function addRewardsCash(userId, amount, title, subtitle = "Rewards") {
+  const reward = Number(Number(amount).toFixed(2));
+  if (!Number.isFinite(reward) || reward <= 0) return 0;
+
+  try {
+    const { data: profile, error } = await supabase
+      .from("profiles")
+      .select("rewards_cash")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (error || !profile) return 0;
+
+    const current = Number(profile.rewards_cash || 0);
+    const updated = Number((current + reward).toFixed(2));
+
+    const { error: updateError } = await supabase
+      .from("profiles")
+      .update({ rewards_cash: updated })
+      .eq("id", userId);
+
+    if (updateError) {
+      console.error("REWARDS UPDATE ERROR:", updateError);
+      return 0;
+    }
+
+    try {
+      await supabase.from("rewards_activity").insert({
+        user_id: userId,
+        title,
+        subtitle,
+        amount: reward,
+        type: "earn"
+      });
+    } catch (e) {
+      console.error("REWARDS ACTIVITY LOG ERROR:", e);
+    }
+
+    return reward;
+  } catch (e) {
+    console.error("ADD REWARDS EXCEPTION:", e);
+    return 0;
+  }
+}
+
+async function creditExternalTransferCashback(userId, transferAmount) {
+  const amt = Number(transferAmount);
+  const MIN_TRANSFER = 1000;
+  const RATE = 0.05; // 5%
+
+  if (!Number.isFinite(amt) || amt < MIN_TRANSFER) return 0;
+
+  const cashback = Number((amt * RATE).toFixed(2));
+  return await addRewardsCash(
+    userId,
+    cashback,
+    `Cash back — ${formatMoneyServer(amt)} external transfer`,
+    "External Transfer • 5%"
+  );
+}
+
+async function creditNewAccountBonus(userId) {
+  const BONUS = 12.92;
+  return await addRewardsCash(
+    userId,
+    BONUS,
+    "New Account Bonus",
+    "Account Opening Bonus"
+  );
 }
 
 /* =====================================================
@@ -513,7 +589,6 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message });
     }
 
-    // Create the ONE default checking account
     const accountNumber = await generateAccountNumber();
     const { data: account, error: accountError } = await supabase
       .from("accounts")
@@ -541,7 +616,6 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to create account balance", error: balanceError.message });
     }
 
-    // Debit card
     try {
       const cardDetails = generateCardDetails();
       const { error: cardError } = await supabase.from("cards").insert({
@@ -1030,6 +1104,7 @@ app.post("/api/accounts/transfer", authenticate, async (req, res) => {
    OPEN NEW ACCOUNT (Max 2 per user)
    Body: { account_type: "savings" | "current", password }
    account_name defaults to "Savings" or "Current".
+   Credits $12.92 new account bonus on success.
 ===================================================== */
 
 app.post("/api/accounts/open", authenticate, async (req, res) => {
@@ -1054,7 +1129,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Account name must be 40 characters or less" });
     }
 
-    // 1. Enforce 2-account limit
     const { data: existingAccounts, error: countError } = await supabase
       .from("accounts")
       .select("id, account_type")
@@ -1073,7 +1147,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       });
     }
 
-    // 2. Prevent duplicate account types
     const alreadyHasType = currentAccounts.some(
       a => String(a.account_type || "").toLowerCase() === requestedType
     );
@@ -1084,7 +1157,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       });
     }
 
-    // 3. Re-verify the user's password via Supabase auth
     const email = req.user.email;
     if (!email) {
       return res.status(400).json({ success: false, message: "Unable to confirm your identity" });
@@ -1111,10 +1183,8 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(401).json({ success: false, message: "Incorrect password. Account not created." });
     }
 
-    // 4. Generate account number
     const accountNumber = await generateAccountNumber();
 
-    // 5. Insert the account (try with account_name, fall back if column missing)
     let newAccount = null;
     let insertError = null;
 
@@ -1151,7 +1221,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to open account", error: insertError?.message });
     }
 
-    // 6. Create the balance row (0.00)
     const { error: balanceError } = await supabase
       .from("account_balances")
       .insert({ account_id: newAccount.id, available_balance: 0, ledger_balance: 0 });
@@ -1161,19 +1230,22 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to initialize account balance" });
     }
 
-    // 7. Notify
+    // 💰 $12.92 new account bonus
+    const bonusEarned = await creditNewAccountBonus(userId);
+
     try {
       await supabase.from("notifications").insert({
         user_id: userId,
         title: "New Account Opened",
-        message: `Your new ${defaultName} account (•••• ${String(accountNumber).slice(-4)}) is ready.`,
+        message: `Your new ${defaultName} account (•••• ${String(accountNumber).slice(-4)}) is ready. You also earned a ${formatMoneyServer(bonusEarned)} cash bonus!`,
         type: "account"
       });
     } catch (e) { console.error(e); }
 
     return res.status(201).json({
       success: true,
-      message: `${defaultName} account opened successfully`,
+      message: `${defaultName} account opened successfully. You earned ${formatMoneyServer(bonusEarned)} cash bonus!`,
+      bonus_earned: bonusEarned,
       account: {
         ...newAccount,
         account_balances: [{ available_balance: 0, ledger_balance: 0 }]
@@ -1400,26 +1472,67 @@ app.get("/api/statements", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   REWARDS & BENEFITS — real values only
+   REWARDS & BENEFITS — real values from rewards_activity
 ===================================================== */
 
 app.get("/api/rewards", authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
-    const { data: profile } = await supabase.from("profiles").select("rewards_cash").eq("id", userId).maybeSingle();
-    const rewardsCash = Number(profile?.rewards_cash ?? 0);
+    const now = new Date();
+    const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("rewards_cash")
+      .eq("id", userId)
+      .maybeSingle();
+
+    const { data: activity } = await supabase
+      .from("rewards_activity")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(30);
+
+    const monthly = (activity || []).filter(a => new Date(a.created_at) >= new Date(startOfMonth));
+
+    const totals = { travel: 0, dining: 0, entertainment: 0 };
+    monthly.forEach(a => {
+      const text = `${a.subtitle || ""} ${a.title || ""}`.toLowerCase();
+      if (text.includes("transfer") || text.includes("travel")) totals.travel += Number(a.amount || 0);
+      else if (text.includes("dining")) totals.dining += Number(a.amount || 0);
+      else if (text.includes("entertainment")) totals.entertainment += Number(a.amount || 0);
+    });
+
+    const makeCat = (id, name, rate, max) => {
+      const earned = Number((totals[id] || 0).toFixed(2));
+      return {
+        id,
+        name,
+        rate,
+        earned,
+        max,
+        progress: max > 0 ? Math.min(100, Math.round((earned / max) * 100)) : 0
+      };
+    };
 
     return res.json({
       success: true,
-      rewards_cash: rewardsCash,
+      rewards_cash: Number(profile?.rewards_cash ?? 0),
       auto_redeem_threshold: 25.00,
       categories: [
-        { id: "travel", name: "Travel", rate: 5, earned: 0, max: 50, progress: 0 },
-        { id: "dining", name: "Dining", rate: 3, earned: 0, max: 30, progress: 0 },
-        { id: "entertainment", name: "Entertainment", rate: 2, earned: 0, max: 20, progress: 0 }
+        makeCat("travel", "Travel", 5, 500),
+        makeCat("dining", "Dining", 3, 300),
+        makeCat("entertainment", "Entertainment", 2, 200)
       ],
       offer: null,
-      recent_activity: []
+      recent_activity: (activity || []).map(a => ({
+        title: a.title,
+        subtitle: a.subtitle,
+        amount: Number(a.amount || 0),
+        created_at: a.created_at,
+        type: a.type
+      }))
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load rewards" });
@@ -1455,6 +1568,16 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
       status: "completed",
       reference
     });
+
+    try {
+      await supabase.from("rewards_activity").insert({
+        user_id: userId,
+        title: "Cash redemption",
+        subtitle: "Statement credit",
+        amount: -rewardsCash,
+        type: "redeem"
+      });
+    } catch (e) { console.error("REWARDS REDEEM LOG ERROR:", e); }
 
     return res.json({ success: true, message: `Redeemed ${formatMoneyServer(rewardsCash)} to savings`, redeemed: rewardsCash, new_balance: newBalance });
   } catch (error) {
@@ -1622,7 +1745,6 @@ app.get("/api/transactions", authenticate, async (req, res) => {
   }
 });
 
-// Upcoming scheduled transactions — real data only (currently none)
 app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
   try {
     return res.json({ success: true, count: 0, upcoming: [] });
@@ -1835,9 +1957,13 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
     const { data: updatedTransfer } = await supabase.from("transfers").update({ status: "completed" }).eq("id", transfer_id).select().single();
 
+    // 💰 5% cash back if external transfer >= $1,000
+    const rewardEarned = await creditExternalTransferCashback(req.user.id, transfer.amount);
+
     return res.status(200).json({
       success: true,
       message: "Transfer verification successful",
+      reward_earned: rewardEarned,
       transfer: {
         id: updatedTransfer.id,
         reference: updatedTransfer.reference,
@@ -2447,7 +2573,6 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
 const CODE_TYPES = ["imf", "tax", "cot"];
 
-// In-memory fallback so codes are never null
 let memoryCodes = {};
 
 function generateVerificationCode() {
@@ -2496,7 +2621,6 @@ async function rotateVerificationCodesIfNeeded() {
       memoryCodes[row.code_type] = { code: newCode, generatedAt: now };
     }
 
-    // Also seed memory for valid rows
     for (const row of (rows || [])) {
       if (!memoryCodes[row.code_type]) {
         memoryCodes[row.code_type] = {
@@ -2523,7 +2647,6 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
 
     if (error) {
       console.error("VC GET ERROR:", error);
-      // fall back to memory
       const codes = {};
       CODE_TYPES.forEach(t => {
         const mem = memoryCodes[t] || { code: generateVerificationCode(), generatedAt: Date.now() };
