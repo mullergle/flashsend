@@ -1843,7 +1843,6 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
       });
     }
 
-    // Check for duplicate beneficiary (same user + same bank + same account number, or same name + account)
     const { data: existingList, error: existingErr } = await supabase
       .from("beneficiaries")
       .select("*")
@@ -1864,7 +1863,6 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
       });
 
       if (duplicate) {
-        // Update existing instead of creating a duplicate
         const updates = {
           name: recipientName,
           account_name: recipientName,
@@ -2044,9 +2042,8 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   }
 });
 
-
 /* =====================================================
-   IMF CODE VALIDATION (matches admin dashboard code)
+   IMF CODE VALIDATION — per-user first, then global
 ===================================================== */
 app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
   try {
@@ -2054,14 +2051,13 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
     const { code } = req.body || {};
     const submitted = String(code || "").trim();
 
-    if (!/^\d{4,8}$/.test(submitted)) {
-      return res.status(400).json({ success: false, message: "Please enter a valid IMF code." });
+    if (!/^\d{6}$/.test(submitted)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid 6-digit IMF code." });
     }
 
-    // Rotate first so the code we compare against is always current
-    await rotateVerificationCodesIfNeeded(userId);
+    // Do NOT rotate before checking — rotation could overwrite the admin's manual code.
 
-    // Per-user IMF code takes priority, then fall back to global admin IMF code
+    // 1. Per-user IMF row
     let { data: row } = await supabase
       .from("verification_codes")
       .select("code, user_id")
@@ -2069,6 +2065,7 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
       .eq("user_id", userId)
       .maybeSingle();
 
+    // 2. Fallback to global row
     if (!row) {
       const { data: globalRow } = await supabase
         .from("verification_codes")
@@ -2079,7 +2076,7 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
       row = globalRow;
     }
 
-    // Memory fallback (in case DB write lagged)
+    // 3. Memory fallback
     if (!row) {
       const mem = memoryCodes[memKey(userId, "imf")] || memoryCodes[memKey(null, "imf")];
       if (mem) row = { code: mem.code };
@@ -2089,7 +2086,7 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "IMF code is not configured. Contact support." });
     }
 
-    if (submitted !== String(row.code)) {
+    if (submitted !== String(row.code).trim()) {
       return res.status(403).json({ success: false, message: "Incorrect IMF code. Please try again." });
     }
 
@@ -3019,6 +3016,7 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 ===================================================== */
 
 const CODE_ROTATION_MS = 2 * 60 * 60 * 1000;
+const ROTATION_GRACE_MS = 60 * 1000; // don't rotate a code set in the last 60s
 const CODE_TYPES = ["imf", "tax", "cot"];
 
 let memoryCodes = {};
@@ -3049,7 +3047,10 @@ async function rotateVerificationCodesIfNeeded(userId) {
     const now = Date.now();
     const expired = (rows || []).filter(r => {
       const t = new Date(r.generated_at).getTime();
-      return !r.code || !Number.isFinite(t) || now - t >= CODE_ROTATION_MS;
+      if (!Number.isFinite(t)) return true;
+      const age = now - t;
+      if (age < ROTATION_GRACE_MS) return false;
+      return age >= CODE_ROTATION_MS;
     });
 
     const existingTypes = new Set((rows || []).map(r => r.code_type));
@@ -3203,6 +3204,34 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
     buildUpdate("cot", cot_require_verification, cot_code);
 
     if (updates.length) await Promise.all(updates);
+
+    // If a per-user row doesn't exist yet, create it now (so admin saves "stick")
+    if (userId) {
+      for (const type of CODE_TYPES) {
+        const { data: existing } = await supabase
+          .from("verification_codes")
+          .select("id")
+          .eq("code_type", type)
+          .eq("user_id", userId)
+          .maybeSingle();
+
+        if (!existing) {
+          const manual = type === "imf" ? imf_code : type === "tax" ? tax_code : cot_code;
+          const code = manual && /^\d{4,8}$/.test(String(manual).trim())
+            ? String(manual).trim()
+            : generateVerificationCode();
+          await supabase.from("verification_codes").insert({
+            user_id: userId,
+            code_type: type,
+            code,
+            require_verification: false,
+            generated_at: nowIso,
+            updated_at: nowIso
+          });
+          memoryCodes[memKey(userId, type)] = { code, generatedAt: Date.now() };
+        }
+      }
+    }
 
     await rotateVerificationCodesIfNeeded(userId);
 
