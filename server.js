@@ -3012,122 +3012,65 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   VERIFICATION CODES (per-user, auto-rotating every 2h)
+   VERIFICATION CODES — GLOBAL (shared by all users)
 ===================================================== */
 
-const CODE_ROTATION_MS = 2 * 60 * 60 * 1000;
-const ROTATION_GRACE_MS = 60 * 1000; // don't rotate a code set in the last 60s
 const CODE_TYPES = ["imf", "tax", "cot"];
-
-let memoryCodes = {};
 
 function generateVerificationCode() {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-function memKey(userId, type) {
-  return `${userId || "global"}:${type}`;
-}
-
-async function rotateVerificationCodesIfNeeded(userId) {
+/* Ensure the three global rows exist (user_id = null). Only INSERT if missing;
+   never overwrite an admin-saved code automatically. */
+async function ensureGlobalVerificationCodes() {
   try {
-    const query = supabase
-      .from("verification_codes")
-      .select("id, user_id, code_type, code, require_verification, generated_at");
+    for (const type of CODE_TYPES) {
+      const { data: existing } = await supabase
+        .from("verification_codes")
+        .select("id, code, generated_at")
+        .eq("code_type", type)
+        .is("user_id", null)
+        .maybeSingle();
 
-    const { data: rows, error } = userId
-      ? await query.eq("user_id", userId)
-      : await query.is("user_id", null);
-
-    if (error) {
-      console.error("VC ROTATE SELECT ERROR:", error);
-      return;
-    }
-
-    const now = Date.now();
-    const expired = (rows || []).filter(r => {
-      const t = new Date(r.generated_at).getTime();
-      if (!Number.isFinite(t)) return true;
-      const age = now - t;
-      if (age < ROTATION_GRACE_MS) return false;
-      return age >= CODE_ROTATION_MS;
-    });
-
-    const existingTypes = new Set((rows || []).map(r => r.code_type));
-    const missing = CODE_TYPES.filter(t => !existingTypes.has(t));
-
-    for (const type of missing) {
-      const newCode = generateVerificationCode();
-      await supabase.from("verification_codes").insert({
-        user_id: userId || null,
-        code_type: type,
-        code: newCode,
-        require_verification: false,
-        generated_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      });
-      memoryCodes[memKey(userId, type)] = { code: newCode, generatedAt: now };
-    }
-
-    for (const row of expired) {
-      const newCode = generateVerificationCode();
-      await supabase.from("verification_codes").update({
-        code: newCode,
-        generated_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      }).eq("id", row.id);
-      memoryCodes[memKey(userId, row.code_type)] = { code: newCode, generatedAt: now };
-    }
-
-    for (const row of (rows || [])) {
-      if (!memoryCodes[memKey(userId, row.code_type)]) {
-        memoryCodes[memKey(userId, row.code_type)] = {
-          code: row.code,
-          generatedAt: new Date(row.generated_at).getTime()
-        };
+      if (!existing || !existing.code) {
+        const code = generateVerificationCode();
+        if (existing) {
+          await supabase.from("verification_codes")
+            .update({ code, generated_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+            .eq("id", existing.id);
+        } else {
+          await supabase.from("verification_codes").insert({
+            user_id: null,
+            code_type: type,
+            code,
+            require_verification: false,
+            generated_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          });
+        }
       }
     }
   } catch (e) {
-    console.error("VC ROTATE EXCEPTION:", e);
+    console.error("ENSURE GLOBAL VC ERROR:", e);
   }
 }
 
-rotateVerificationCodesIfNeeded(null);
-setInterval(() => rotateVerificationCodesIfNeeded(null), 60 * 1000);
+ensureGlobalVerificationCodes();
 
+/* GET — always returns the global codes (ignores ?user_id=) */
 app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
-    const userId = req.query.user_id || null;
+    await ensureGlobalVerificationCodes();
 
-    await rotateVerificationCodesIfNeeded(userId);
-
-    const query = supabase
+    const { data: rows, error } = await supabase
       .from("verification_codes")
-      .select("code_type, code, require_verification, generated_at, updated_at");
-
-    const { data: rows, error } = userId
-      ? await query.eq("user_id", userId)
-      : await query.is("user_id", null);
+      .select("code_type, code, require_verification, generated_at, updated_at")
+      .is("user_id", null);
 
     if (error) {
       console.error("VC GET ERROR:", error);
-      const codes = {};
-      CODE_TYPES.forEach(t => {
-        const mem = memoryCodes[memKey(userId, t)] || { code: generateVerificationCode(), generatedAt: Date.now() };
-        memoryCodes[memKey(userId, t)] = mem;
-        codes[t] = { code: mem.code, requireVerification: false, generatedAt: mem.generatedAt };
-      });
-      const nextRotationAt = Math.min(...CODE_TYPES.map(t => codes[t].generatedAt + CODE_ROTATION_MS));
-      return res.json({
-        success: true,
-        codes,
-        nextRotationAt,
-        rotationMs: CODE_ROTATION_MS,
-        repositories: CODE_TYPES.map(t => ({
-          label: t === "imf" ? "IMF Code" : t === "tax" ? "Tax Code" : "COT Code",
-          code: codes[t].code
-        }))
-      });
+      return res.status(500).json({ success: false, message: "Unable to load verification codes" });
     }
 
     const map = {};
@@ -3136,29 +3079,16 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
     const codes = {};
     CODE_TYPES.forEach(t => {
       const r = map[t] || {};
-      const code = r.code || memoryCodes[memKey(userId, t)]?.code || generateVerificationCode();
-      const generatedAt = r.generated_at
-        ? new Date(r.generated_at).getTime()
-        : (memoryCodes[memKey(userId, t)]?.generatedAt || Date.now());
-
-      memoryCodes[memKey(userId, t)] = { code, generatedAt };
-
       codes[t] = {
-        code,
+        code: r.code || generateVerificationCode(),
         requireVerification: !!r.require_verification,
-        generatedAt
+        generatedAt: r.generated_at ? new Date(r.generated_at).getTime() : Date.now()
       };
     });
-
-    const nextRotationAt = Math.min(
-      ...CODE_TYPES.map(t => (codes[t].generatedAt || Date.now()) + CODE_ROTATION_MS)
-    );
 
     return res.json({
       success: true,
       codes,
-      nextRotationAt,
-      rotationMs: CODE_ROTATION_MS,
       repositories: CODE_TYPES.map(t => ({
         label: t === "imf" ? "IMF Code" : t === "tax" ? "Tax Code" : "COT Code",
         code: codes[t].code
@@ -3170,9 +3100,9 @@ app.get("/api/admin/verification-codes", authenticate, async (req, res) => {
   }
 });
 
+/* POST — saves global codes (ignores ?user_id=) */
 app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
   try {
-    const userId = req.query.user_id || req.body?.user_id || null;
     const {
       imf_require_verification,
       tax_require_verification,
@@ -3182,8 +3112,8 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
       cot_code
     } = req.body || {};
 
-    const updates = [];
     const nowIso = new Date().toISOString();
+    const updates = [];
 
     const buildUpdate = (type, requireVal, manualCode) => {
       const patch = { updated_at: nowIso };
@@ -3191,11 +3121,14 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
       if (manualCode && /^\d{4,8}$/.test(String(manualCode).trim())) {
         patch.code = String(manualCode).trim();
         patch.generated_at = nowIso;
-        memoryCodes[memKey(userId, type)] = { code: patch.code, generatedAt: Date.now() };
       }
       if (Object.keys(patch).length > 1) {
-        const q = supabase.from("verification_codes").update(patch).eq("code_type", type);
-        updates.push(userId ? q.eq("user_id", userId) : q.is("user_id", null));
+        updates.push(
+          supabase.from("verification_codes")
+            .update(patch)
+            .eq("code_type", type)
+            .is("user_id", null)
+        );
       }
     };
 
@@ -3205,59 +3138,34 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
 
     if (updates.length) await Promise.all(updates);
 
-    // If a per-user row doesn't exist yet, create it now (so admin saves "stick")
-    if (userId) {
-      for (const type of CODE_TYPES) {
-        const { data: existing } = await supabase
-          .from("verification_codes")
-          .select("id")
-          .eq("code_type", type)
-          .eq("user_id", userId)
-          .maybeSingle();
+    // Insert any missing global rows so a save always "sticks"
+    await ensureGlobalVerificationCodes();
 
-        if (!existing) {
-          const manual = type === "imf" ? imf_code : type === "tax" ? tax_code : cot_code;
-          const code = manual && /^\d{4,8}$/.test(String(manual).trim())
-            ? String(manual).trim()
-            : generateVerificationCode();
-          await supabase.from("verification_codes").insert({
-            user_id: userId,
-            code_type: type,
-            code,
-            require_verification: false,
-            generated_at: nowIso,
-            updated_at: nowIso
-          });
-          memoryCodes[memKey(userId, type)] = { code, generatedAt: Date.now() };
-        }
-      }
-    }
-
-    await rotateVerificationCodesIfNeeded(userId);
-
-    const query = supabase
+    const { data: rows } = await supabase
       .from("verification_codes")
-      .select("code_type, code, require_verification, generated_at");
-    const { data: rows } = userId
-      ? await query.eq("user_id", userId)
-      : await query.is("user_id", null);
+      .select("code_type, code, require_verification, generated_at")
+      .is("user_id", null);
 
     const map = {};
     (rows || []).forEach(r => { map[r.code_type] = r; });
 
-    const nextRotationAt = Math.min(
-      ...CODE_TYPES.map(t =>
-        new Date(map[t]?.generated_at || memoryCodes[memKey(userId, t)]?.generatedAt || Date.now()).getTime() + CODE_ROTATION_MS
-      )
-    );
+    const codes = {};
+    CODE_TYPES.forEach(t => {
+      const r = map[t] || {};
+      codes[t] = {
+        code: r.code || "",
+        requireVerification: !!r.require_verification,
+        generatedAt: r.generated_at ? new Date(r.generated_at).getTime() : Date.now()
+      };
+    });
 
     return res.json({
       success: true,
-      message: "Verification settings saved",
-      nextRotationAt,
-      rotationMs: CODE_ROTATION_MS
+      message: "Global verification codes saved",
+      codes
     });
   } catch (error) {
+    console.error("VC POST EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to save verification codes" });
   }
 });
