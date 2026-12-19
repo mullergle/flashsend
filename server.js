@@ -3191,94 +3191,227 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
 async function handleAdminDeposit(req, res) {
   try {
     const userId = req.params.id;
-    const { account_type, amount, depositor_name, description, note, reference: clientReference } = req.body || {};
+    const {
+      account_type,
+      amount,
+      depositor_name,
+      description,
+      narration,
+      note,
+      reference: clientReference,
+      transaction_date,
+      bank_region,
+      bank_name,
+      routing_number,
+      swift_code
+    } = req.body || {};
 
     const type = String(account_type || "checking").trim().toLowerCase();
     const depositAmount = Number(amount);
     const depositorName = String(depositor_name || "").trim();
     const cleanNote = String(note || "").trim();
-    const cleanDescription = String(description || "").trim() || `Deposit from ${depositorName}`;
 
-    if (!["checking", "savings", "card"].includes(type)) return res.status(400).json({ success: false, message: "Invalid account_type" });
-    if (!Number.isFinite(depositAmount) || depositAmount <= 0) return res.status(400).json({ success: false, message: "Amount must be greater than zero" });
-    if (depositorName.length < 2) return res.status(400).json({ success: false, message: "Depositor name required" });
+    // Narration / description: prefer `narration` from the new form,
+    // fall back to `description`, then a default
+    const cleanDescription =
+      String(narration || "").trim() ||
+      String(description || "").trim() ||
+      `Deposit from ${depositorName}`;
 
-    const { data: profile, error: profileError } = await supabase.from("profiles").select("id, is_admin").eq("id", userId).maybeSingle();
-    if (profileError || !profile) return res.status(404).json({ success: false, message: "User not found" });
-    if (isAdminValue(profile.is_admin)) return res.status(403).json({ success: false, message: "Cannot deposit into admin accounts" });
+    if (!["checking", "savings", "card"].includes(type)) {
+      return res.status(400).json({ success: false, message: "Invalid account_type" });
+    }
+    if (!Number.isFinite(depositAmount) || depositAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Amount must be greater than zero" });
+    }
+    if (depositorName.length < 2) {
+      return res.status(400).json({ success: false, message: "Depositor name required" });
+    }
 
-    const { data: accounts, error: accountsError } = await supabase.from("accounts").select("*").eq("user_id", userId);
-    if (accountsError) return res.status(500).json({ success: false, message: accountsError.message });
+    // Optional bank detail validation
+    const cleanRegion = String(bank_region || "us").trim().toLowerCase();
+    const cleanBankName = String(bank_name || "").trim() || null;
+    const cleanRouting = cleanRegion === "us" ? (String(routing_number || "").trim() || null) : null;
+    const cleanSwift = cleanRegion === "intl" ? (String(swift_code || "").trim().toUpperCase() || null) : null;
+
+    if (cleanRouting && !/^\d{9}$/.test(cleanRouting)) {
+      return res.status(400).json({ success: false, message: "Routing number must be 9 digits" });
+    }
+    if (cleanSwift && !/^[A-Z0-9]{8,11}$/.test(cleanSwift)) {
+      return res.status(400).json({ success: false, message: "SWIFT / BIC must be 8–11 characters" });
+    }
+
+    // Optional custom transaction date/time
+    let cleanCreatedAt = null;
+    if (transaction_date) {
+      const d = new Date(transaction_date);
+      if (!isNaN(d.getTime())) cleanCreatedAt = d.toISOString();
+    }
+
+    const { data: profile, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, is_admin")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (profileError || !profile) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    if (isAdminValue(profile.is_admin)) {
+      return res.status(403).json({ success: false, message: "Cannot deposit into admin accounts" });
+    }
+
+    const { data: accounts, error: accountsError } = await supabase
+      .from("accounts")
+      .select("*")
+      .eq("user_id", userId);
+
+    if (accountsError) {
+      return res.status(500).json({ success: false, message: accountsError.message });
+    }
 
     const accountList = accounts || [];
     let targetAccount = null;
-    if (type === "checking") targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
-    else if (type === "savings") targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
 
-    if (!targetAccount) return res.status(404).json({ success: false, message: `${type} account not found` });
+    if (type === "checking") {
+      targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
+    } else if (type === "savings") {
+      targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
+    } else if (type === "card") {
+      targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
+    }
 
-    const { data: existingBalance } = await supabase.from("account_balances").select("*").eq("account_id", targetAccount.id).maybeSingle();
+    if (!targetAccount) {
+      return res.status(404).json({ success: false, message: `${type} account not found` });
+    }
+
+    const { data: existingBalance } = await supabase
+      .from("account_balances")
+      .select("*")
+      .eq("account_id", targetAccount.id)
+      .maybeSingle();
+
     const currentBalance = Number(existingBalance?.available_balance || 0);
     const newBalance = Number((currentBalance + depositAmount).toFixed(2));
 
     if (existingBalance) {
-      const { error: balUpdateError } = await supabase.from("account_balances").update({
-        available_balance: newBalance, ledger_balance: newBalance, updated_at: new Date().toISOString()
-      }).eq("account_id", targetAccount.id);
-      if (balUpdateError) return res.status(500).json({ success: false, message: "Unable to update balance" });
+      const { error: balUpdateError } = await supabase
+        .from("account_balances")
+        .update({
+          available_balance: newBalance,
+          ledger_balance: newBalance,
+          updated_at: new Date().toISOString()
+        })
+        .eq("account_id", targetAccount.id);
+
+      if (balUpdateError) {
+        return res.status(500).json({ success: false, message: "Unable to update balance" });
+      }
     } else {
-      const { error: balInsertError } = await supabase.from("account_balances").insert({
-        account_id: targetAccount.id, available_balance: newBalance, ledger_balance: newBalance
-      });
-      if (balInsertError) return res.status(500).json({ success: false, message: "Unable to create balance" });
+      const { error: balInsertError } = await supabase
+        .from("account_balances")
+        .insert({
+          account_id: targetAccount.id,
+          available_balance: newBalance,
+          ledger_balance: newBalance
+        });
+
+      if (balInsertError) {
+        return res.status(500).json({ success: false, message: "Unable to create balance" });
+      }
     }
 
     const reference = String(clientReference || "").trim() || generateReference("DEP");
+
     const transactionRow = {
-      user_id: userId, account_id: targetAccount.id, account_number: targetAccount.account_number,
-      amount: depositAmount, type: "Deposit", direction: "in",
-      description: cleanDescription, status: "completed", reference: reference,
-      depositor_name: depositorName, note: cleanNote || null, account_type: type,
-      created_by: "admin", recipient_name: depositorName
+      user_id: userId,
+      account_id: targetAccount.id,
+      account_number: targetAccount.account_number,
+      amount: depositAmount,
+      type: "Deposit",
+      direction: "in",
+      description: cleanDescription,
+      status: "completed",
+      reference: reference,
+      depositor_name: depositorName,
+      bank_name: cleanBankName,
+      routing_number: cleanRouting,
+      swift_code: cleanSwift,
+      bank_region: cleanRegion,
+      note: cleanNote || null,
+      account_type: type,
+      created_by: "admin",
+      recipient_name: depositorName
     };
 
-    const { data: savedTransaction, error: txError } = await supabase.from("transactions").insert(transactionRow).select().single();
+    if (cleanCreatedAt) {
+      transactionRow.created_at = cleanCreatedAt;
+    }
+
+    let { data: savedTransaction, error: txError } = await supabase
+      .from("transactions")
+      .insert(transactionRow)
+      .select()
+      .single();
+
+    // If the transactions table doesn't yet have the new columns, retry without them
+    if (txError && /column|schema|account_number/i.test(txError.message || "")) {
+      const fallbackRow = {
+        user_id: userId,
+        account_id: targetAccount.id,
+        amount: depositAmount,
+        type: "Deposit",
+        direction: "in",
+        description: cleanDescription,
+        status: "completed",
+        reference: reference,
+        depositor_name: depositorName,
+        note: cleanNote || null,
+        account_type: type,
+        created_by: "admin",
+        recipient_name: depositorName
+      };
+      if (cleanCreatedAt) fallbackRow.created_at = cleanCreatedAt;
+
+      const retry = await supabase.from("transactions").insert(fallbackRow).select().single();
+      savedTransaction = retry.data;
+      txError = retry.error;
+    }
+
     if (txError) {
-      if (txError.message.includes("account_number")) {
-        delete transactionRow.account_number;
-        const { data: retryTx, error: retryError } = await supabase.from("transactions").insert(transactionRow).select().single();
-        if (retryError) return res.status(500).json({ success: false, message: "Unable to save deposit receipt" });
-        try {
-          await supabase.from("notifications").insert({
-            user_id: userId, title: "Deposit Received",
-            message: `${formatMoneyServer(depositAmount)} deposited by ${depositorName}. Ref: ${reference}`,
-            type: "transaction"
-          });
-        } catch (e) {}
-        return res.status(201).json({ success: true, message: "Deposit recorded", reference, new_balance: newBalance, transaction: retryTx });
-      }
       return res.status(500).json({ success: false, message: "Unable to save deposit receipt" });
     }
 
     try {
       await supabase.from("notifications").insert({
-        user_id: userId, title: "Deposit Received",
-        message: `${formatMoneyServer(depositAmount)} deposited by ${depositorName}. Ref: ${reference}`,
+        user_id: userId,
+        title: "Deposit Received",
+        message: `${formatMoneyServer(depositAmount)} deposited by ${depositorName}. ${cleanDescription ? cleanDescription + ". " : ""}Ref: ${reference}`,
         type: "transaction"
       });
-    } catch (notifyError) { console.error("ADMIN DEPOSIT NOTIFICATION ERROR:", notifyError); }
+    } catch (notifyError) {
+      console.error("ADMIN DEPOSIT NOTIFICATION ERROR:", notifyError);
+    }
 
     return res.status(201).json({
-      success: true, message: "Deposit recorded successfully",
-      reference, new_balance: newBalance, transaction: savedTransaction
+      success: true,
+      message: "Deposit recorded successfully",
+      reference,
+      new_balance: newBalance,
+      transaction: savedTransaction
     });
   } catch (error) {
-    return res.status(500).json({ success: false, message: "Unable to process deposit", error: error.message });
+    return res.status(500).json({
+      success: false,
+      message: "Unable to process deposit",
+      error: error.message
+    });
   }
 }
 
 app.post("/api/admin/users/:id/deposits", authenticateAdmin, handleAdminDeposit);
 app.post("/api/admin/users/:id/transactions", authenticateAdmin, handleAdminDeposit);
+
 
 /* =====================================================
    PROFILE PHOTO — CUSTOMERS CANNOT CHANGE
