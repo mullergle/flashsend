@@ -268,6 +268,32 @@ async function getUserLoanCooldown(userId) {
   }
 }
 
+/* =====================================================
+   LOAN LIMIT — remaining borrowing capacity
+===================================================== */
+async function getUserLoanLimitInfo(userId) {
+  try {
+    const { data: approved, error } = await supabase
+      .from("loans")
+      .select("amount")
+      .eq("user_id", userId)
+      .eq("status", "approved");
+
+    if (error) {
+      console.error("LOAN LIMIT QUERY ERROR:", error);
+      return { max: LOAN_MAX_AMOUNT, used: 0, remaining: LOAN_MAX_AMOUNT };
+    }
+
+    const used = (approved || []).reduce((sum, l) => sum + Number(l.amount || 0), 0);
+    const remaining = Math.max(0, Number((LOAN_MAX_AMOUNT - used).toFixed(2)));
+
+    return { max: LOAN_MAX_AMOUNT, used: Number(used.toFixed(2)), remaining };
+  } catch (e) {
+    console.error("LOAN LIMIT EXCEPTION:", e);
+    return { max: LOAN_MAX_AMOUNT, used: 0, remaining: LOAN_MAX_AMOUNT };
+  }
+}
+
 function shapeLoan(l) {
   return {
     id: l.id,
@@ -3125,10 +3151,10 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
     const loanAmount = Number(amount);
     const months = Number(term_months);
 
-    if (!Number.isFinite(loanAmount) || loanAmount < LOAN_MIN_AMOUNT || loanAmount > LOAN_MAX_AMOUNT) {
+    if (!Number.isFinite(loanAmount) || loanAmount < LOAN_MIN_AMOUNT) {
       return res.status(400).json({
         success: false,
-        message: `Loan amount must be between ${LOAN_MIN_AMOUNT} and ${LOAN_MAX_AMOUNT}.`
+        message: `Loan amount must be at least ${LOAN_MIN_AMOUNT}.`
       });
     }
     if (!Number.isFinite(months) || months <= 0) {
@@ -3181,6 +3207,23 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
       });
     }
 
+    // Enforce remaining borrowing limit
+    const limitInfo = await getUserLoanLimitInfo(userId);
+    if (limitInfo.remaining <= 0) {
+      return res.status(403).json({
+        success: false,
+        message: `You have reached your total borrowing limit of ${formatMoneyForCurrency(LOAN_MAX_AMOUNT, "USD")}. Repay existing loans to borrow again.`,
+        limit: limitInfo
+      });
+    }
+    if (loanAmount > limitInfo.remaining) {
+      return res.status(400).json({
+        success: false,
+        message: `Your remaining loan limit is ${formatMoneyForCurrency(limitInfo.remaining, "USD")}. You cannot borrow more than that.`,
+        limit: limitInfo
+      });
+    }
+
     const terms = calculateLoanTerms(loanAmount, months, LOAN_DEFAULT_APR);
     const reference = generateReference("LOAN");
     const finalCurrency = String(currency || account.currency || "USD").trim().toUpperCase();
@@ -3229,7 +3272,8 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
     return res.status(201).json({
       success: true,
       message: `Your loan application for ${formatMoneyForCurrency(loanAmount, finalCurrency)} is being processed. Please hold on.`,
-      loan: shapeLoan(loan)
+      loan: shapeLoan(loan),
+      limit: limitInfo
     });
   } catch (error) {
     console.error("LOAN APPLY ERROR:", error);
@@ -3251,12 +3295,14 @@ app.get("/api/loans/mine", authenticate, async (req, res) => {
     const shaped = (loans || []).map(shapeLoan);
     const pending = shaped.find(l => l.status === "pending") || null;
     const cooldown = await getUserLoanCooldown(req.user.id);
+    const limit = await getUserLoanLimitInfo(req.user.id);
 
     return res.json({
       success: true,
       loans: shaped,
       pending_loan: pending,
-      cooldown
+      cooldown,
+      limit
     });
   } catch (error) {
     console.error("LOAN MINE ERROR:", error);
