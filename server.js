@@ -54,7 +54,7 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
-// Raised to 12mb so base64-uploaded ID documents fit
+// Raised to 12mb so base64-uploaded ID documents & face photos fit
 app.use(express.json({ limit: "12mb" }));
 
 /* =====================================================
@@ -167,7 +167,7 @@ async function ensurePhotoBucket() {
   } catch (e) { console.error("ENSURE BUCKET ERROR:", e); }
 }
 
-/* ====== NEW: ID document bucket helpers ====== */
+/* ====== ID document bucket helpers ====== */
 async function ensureIdDocumentBucket() {
   try {
     const { data } = await supabase.storage.getBucket(ID_DOCUMENT_BUCKET);
@@ -215,6 +215,11 @@ async function uploadIdDocument(userId, side, dataUrl) {
   }
 
   return fileName;
+}
+
+async function removeUploadedDocs(paths) {
+  if (!paths || !paths.length) return;
+  try { await supabase.storage.from(ID_DOCUMENT_BUCKET).remove(paths); } catch (e) { console.error("REMOVE DOCS ERROR:", e); }
 }
 
 /* ====== Existing: account number generator ====== */
@@ -444,7 +449,6 @@ async function sendOtpEmail(toEmail, code, subject, bodyHtml) {
   } catch (err) { console.error("OTP EMAIL ERROR:", err); }
 }
 
-/* ====== NEW: registration notification email ====== */
 async function sendRegistrationStatusEmail(toEmail, approved, reason = null, firstName = "") {
   if (!SEND_TRANSFER_OTP_EMAIL) return;
   try {
@@ -784,23 +788,26 @@ app.get(["/admin/users", "/api/admin/users"], authenticateAdmin, async (req, res
       avatarMap.set(p.id, await getProfileAvatarUrl(p.avatar_path));
     }));
 
-    const users = (profiles || []).filter(profile => !isAdminValue(profile.is_admin)).map(profile => {
-      const authUser = authMap.get(profile.id);
-      const userAccounts = accountsByUser.get(profile.id) || [];
-      const account = userAccounts.find(item => String(item.account_type || "").toLowerCase() === "checking") || userAccounts[0] || null;
-      const accountBalance = account ? balanceMap.get(account.id) : null;
-      const fullName = `${profile.first_name || ""} ${profile.surname || ""}`.trim() || "Unnamed User";
-      const balance = Number(accountBalance?.available_balance ?? accountBalance?.balance ?? 0);
+    const users = (profiles || [])
+      .filter(profile => !isAdminValue(profile.is_admin))
+      .filter(profile => String(profile.registration_status || "verified").toLowerCase() === "verified")
+      .map(profile => {
+        const authUser = authMap.get(profile.id);
+        const userAccounts = accountsByUser.get(profile.id) || [];
+        const account = userAccounts.find(item => String(item.account_type || "").toLowerCase() === "checking") || userAccounts[0] || null;
+        const accountBalance = account ? balanceMap.get(account.id) : null;
+        const fullName = `${profile.first_name || ""} ${profile.surname || ""}`.trim() || "Unnamed User";
+        const balance = Number(accountBalance?.available_balance ?? accountBalance?.balance ?? 0);
 
-      return {
-        id: profile.id, full_name: fullName,
-        first_name: profile.first_name || "", surname: profile.surname || "",
-        email: authUser?.email || profile.email || "No email",
-        phone: profile.phone || "", currency: profile.currency || "USD",
-        avatar_url: avatarMap.get(profile.id) || null, balance,
-        account, account_balance: accountBalance, accounts: userAccounts
-      };
-    });
+        return {
+          id: profile.id, full_name: fullName,
+          first_name: profile.first_name || "", surname: profile.surname || "",
+          email: authUser?.email || profile.email || "No email",
+          phone: profile.phone || "", currency: profile.currency || "USD",
+          avatar_url: avatarMap.get(profile.id) || null, balance,
+          account, account_balance: accountBalance, accounts: userAccounts
+        };
+      });
 
     return res.json({ success: true, users });
   } catch (error) { return res.status(500).json({ success: false, message: "Unable to load users", error: error.message }); }
@@ -862,13 +869,14 @@ app.post("/api/auth/register", async (req, res) => {
   const uploadedPaths = [];
   let frontPath = null;
   let backPath = null;
+  let facePath = null;
 
   try {
     const {
       fname, sname, email, ssn, phone, pass, cpass,
       country, state, city, address, terms, currency,
       citizenship, verification_method, face_verified,
-      id_front_image, id_back_image
+      id_front_image, id_back_image, face_image
     } = req.body || {};
 
     const cleanEmail = String(email || "").trim().toLowerCase();
@@ -890,7 +898,6 @@ app.post("/api/auth/register", async (req, res) => {
     if (pass !== cpass) return res.status(400).json({ success: false, message: "Passwords do not match" });
     if (String(pass).length < 8) return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
 
-    // Validate citizenship path
     if (!["us_citizen", "non_us_citizen"].includes(cleanCitizenship)) {
       return res.status(400).json({ success: false, message: "Citizenship status is required" });
     }
@@ -902,8 +909,10 @@ app.post("/api/auth/register", async (req, res) => {
       if (face_verified !== true && face_verified !== "true") {
         return res.status(400).json({ success: false, message: "Face verification is required for U.S. citizens" });
       }
+      if (!face_image || !String(face_image).startsWith("data:")) {
+        return res.status(400).json({ success: false, message: "Face verification photo is required for U.S. citizens" });
+      }
     } else {
-      // Non-citizen — must upload both sides of ID
       if (!id_front_image || !String(id_front_image).startsWith("data:")) {
         return res.status(400).json({ success: false, message: "Front of government ID is required" });
       }
@@ -912,14 +921,26 @@ app.post("/api/auth/register", async (req, res) => {
       }
     }
 
-    // Create auth user
     const { data: authData, error: authError } = await supabase.auth.admin.createUser({
       email: cleanEmail, password: pass, email_confirm: true
     });
     if (authError || !authData?.user) return res.status(400).json({ success: false, message: authError?.message || "Unable to create account" });
     createdUserId = authData.user.id;
 
-    // Upload ID documents if provided
+    // Upload face photo for U.S. citizen
+    if (cleanCitizenship === "us_citizen" && face_image && String(face_image).startsWith("data:")) {
+      try {
+        facePath = await uploadIdDocument(createdUserId, "face", face_image);
+        if (facePath) uploadedPaths.push(facePath);
+      } catch (uploadErr) {
+        console.error("FACE UPLOAD FAILED:", uploadErr);
+        await cleanupRegistration(createdUserId);
+        await removeUploadedDocs(uploadedPaths);
+        return res.status(400).json({ success: false, message: uploadErr.message || "Unable to upload face verification photo" });
+      }
+    }
+
+    // Upload ID documents for non-citizen
     if (cleanCitizenship === "non_us_citizen") {
       try {
         frontPath = await uploadIdDocument(createdUserId, "front", id_front_image);
@@ -934,7 +955,6 @@ app.post("/api/auth/register", async (req, res) => {
       }
     }
 
-    // Create profile — pending verification
     const { error: profileError } = await supabase.from("profiles").insert({
       id: createdUserId,
       first_name: cleanFirstName,
@@ -948,6 +968,7 @@ app.post("/api/auth/register", async (req, res) => {
       face_verified: cleanCitizenship === "us_citizen" && (face_verified === true || face_verified === "true"),
       id_front_path: frontPath,
       id_back_path: backPath,
+      face_image_path: facePath,
       registration_status: REGISTRATION_STATUS.PENDING,
       registration_submitted_at: new Date().toISOString()
     });
@@ -968,7 +989,6 @@ app.post("/api/auth/register", async (req, res) => {
       return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message });
     }
 
-    // Create account + balance + card (customer can't log in yet — admin approval gates this)
     const accountNumber = await generateAccountNumber();
     const { data: account, error: accountError } = await supabase.from("accounts").insert({
       user_id: createdUserId, account_number: accountNumber, account_type: "checking",
@@ -1004,7 +1024,6 @@ app.post("/api/auth/register", async (req, res) => {
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "terms", version: "1.0" }); } catch (error) { console.error(error); }
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "privacy", version: "1.0" }); } catch (error) { console.error(error); }
 
-    // Welcome notification — user will see this once approved and logged in
     try {
       await supabase.from("notifications").insert({
         user_id: createdUserId,
@@ -1029,11 +1048,6 @@ app.post("/api/auth/register", async (req, res) => {
     return res.status(500).json({ success: false, message: error.message || "Unable to complete registration" });
   }
 });
-
-async function removeUploadedDocs(paths) {
-  if (!paths || !paths.length) return;
-  try { await supabase.storage.from(ID_DOCUMENT_BUCKET).remove(paths); } catch (e) { console.error("REMOVE DOCS ERROR:", e); }
-}
 
 /* =====================================================
    LOGIN — WITH VERIFICATION GATE
@@ -1066,7 +1080,6 @@ app.post("/api/auth/login", async (req, res) => {
     profile.avatar_url = await getProfileAvatarUrl(profile.avatar_path);
     const isAdmin = isAdminValue(profile.is_admin);
 
-    // === VERIFICATION GATE (admins are always allowed) ===
     if (!isAdmin) {
       const regStatus = String(profile.registration_status || REGISTRATION_STATUS.VERIFIED).toLowerCase();
       if (regStatus === REGISTRATION_STATUS.PENDING) {
@@ -1206,6 +1219,7 @@ app.get("/api/admin/pending-registrations", authenticateAdmin, async (req, res) 
       const fullName = `${p.first_name || ""} ${p.surname || ""}`.trim() || "Unnamed User";
       const frontUrl = p.id_front_path ? await getIdDocumentSignedUrl(p.id_front_path) : null;
       const backUrl = p.id_back_path ? await getIdDocumentSignedUrl(p.id_back_path) : null;
+      const faceUrl = p.face_image_path ? await getIdDocumentSignedUrl(p.face_image_path) : null;
 
       return {
         id: p.id,
@@ -1222,6 +1236,7 @@ app.get("/api/admin/pending-registrations", authenticateAdmin, async (req, res) 
         ssn: p.ssn || null,
         id_front_url: frontUrl,
         id_back_url: backUrl,
+        face_image_url: faceUrl,
         status: p.registration_status || "pending",
         rejection_reason: p.rejection_reason || null,
         created_at: p.registration_submitted_at || p.created_at,
@@ -1267,7 +1282,6 @@ app.post("/api/admin/pending-registrations/:id/approve", authenticateAdmin, asyn
       return res.status(500).json({ success: false, message: "Unable to approve registration" });
     }
 
-    // In-app notification
     try {
       await supabase.from("notifications").insert({
         user_id: userId,
@@ -1277,7 +1291,6 @@ app.post("/api/admin/pending-registrations/:id/approve", authenticateAdmin, asyn
       });
     } catch (e) { console.error("APPROVE NOTIFICATION ERROR:", e); }
 
-    // Email notification
     let email = null;
     try {
       const { data: authData } = await supabase.auth.admin.getUserById(userId);
@@ -2399,7 +2412,12 @@ app.patch("/api/notifications/:id/read", authenticate, async (req, res) => {
 ===================================================== */
 app.get("/api/admin/stats", authenticateAdmin, async (req, res) => {
   try {
-    const { count: users } = await supabase.from("profiles").select("*", { count: "exact", head: true }).eq("is_admin", false);
+    const { count: users } = await supabase
+      .from("profiles")
+      .select("*", { count: "exact", head: true })
+      .eq("is_admin", false)
+      .eq("registration_status", "verified");
+
     const { count: accounts } = await supabase.from("accounts").select("*", { count: "exact", head: true });
     const { count: pendingWithdrawals } = await supabase.from("withdrawals").select("*", { count: "exact", head: true }).eq("status", "pending");
     const { count: pendingTransfers } = await supabase.from("transfers").select("*", { count: "exact", head: true }).in("status", ["pending", "processing"]);
@@ -2409,7 +2427,8 @@ app.get("/api/admin/stats", authenticateAdmin, async (req, res) => {
     return res.json({
       success: true,
       stats: {
-        users: users || 0, accounts: accounts || 0,
+        users: users || 0,
+        accounts: accounts || 0,
         pending_withdrawals: pendingWithdrawals || 0,
         pending_transfers: pendingTransfers || 0,
         pending_loans: pendingLoans || 0,
@@ -3076,6 +3095,6 @@ app.use((error, req, res, next) => {
 
 app.listen(PORT, async () => {
   await ensurePhotoBucket();
-  await ensureIdDocumentBucket(); // NEW: auto-create ID bucket on startup
+  await ensureIdDocumentBucket();
   console.log(`CredMarkOne API running on port ${PORT}`);
 });
