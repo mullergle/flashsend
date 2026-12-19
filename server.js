@@ -14,6 +14,14 @@ const SEND_TRANSFER_OTP_EMAIL = true;
 const MAX_ACCOUNTS_PER_USER = 3;
 
 /* =====================================================
+   LOAN CONFIG
+===================================================== */
+const LOAN_MIN_AMOUNT = 500;
+const LOAN_MAX_AMOUNT = 10000;
+const LOAN_DEFAULT_APR = 0.0999;
+const LOAN_REJECT_COOLDOWN_MS = 24 * 60 * 60 * 1000;   // 24 hours
+
+/* =====================================================
    CONFIG
 ===================================================== */
 
@@ -205,6 +213,173 @@ function hashPin(pin) {
 }
 
 /* =====================================================
+   LOAN HELPERS
+===================================================== */
+
+function calculateLoanTerms(principal, months, apr = LOAN_DEFAULT_APR) {
+  const p = Number(principal);
+  const m = Number(months);
+  const monthlyRate = apr / 12;
+
+  if (!Number.isFinite(p) || p <= 0) throw new Error("Invalid loan amount");
+  if (!Number.isFinite(m) || m <= 0) throw new Error("Invalid loan term");
+
+  const factor = Math.pow(1 + monthlyRate, m);
+  const monthlyPayment = p * monthlyRate * factor / (factor - 1);
+  const totalRepay = monthlyPayment * m;
+  const totalInterest = totalRepay - p;
+
+  return {
+    monthly_payment: Number(monthlyPayment.toFixed(2)),
+    total_repay: Number(totalRepay.toFixed(2)),
+    total_interest: Number(totalInterest.toFixed(2))
+  };
+}
+
+async function getUserLoanCooldown(userId) {
+  try {
+    const { data: lastRejected, error } = await supabase
+      .from("loans")
+      .select("rejected_at, rejection_reason")
+      .eq("user_id", userId)
+      .eq("status", "rejected")
+      .not("rejected_at", "is", null)
+      .order("rejected_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error || !lastRejected || !lastRejected.rejected_at) {
+      return { active: false, until: null, reason: null, rejected_at: null };
+    }
+
+    const rejectedAt = new Date(lastRejected.rejected_at).getTime();
+    const until = rejectedAt + LOAN_REJECT_COOLDOWN_MS;
+    const isActive = Date.now() < until;
+
+    return {
+      active: isActive,
+      until: isActive ? new Date(until).toISOString() : null,
+      reason: isActive ? (lastRejected.rejection_reason || null) : null,
+      rejected_at: lastRejected.rejected_at
+    };
+  } catch (e) {
+    console.error("LOAN COOLDOWN CHECK ERROR:", e);
+    return { active: false, until: null, reason: null, rejected_at: null };
+  }
+}
+
+function shapeLoan(l) {
+  return {
+    id: l.id,
+    reference: l.reference,
+    amount: Number(l.amount),
+    currency: l.currency,
+    term_months: l.term_months,
+    apr: Number(l.apr),
+    monthly_payment: Number(l.monthly_payment),
+    total_repay: Number(l.total_repay),
+    total_interest: Number(l.total_interest),
+    purpose: l.purpose,
+    monthly_income: l.monthly_income != null ? Number(l.monthly_income) : null,
+    employment_status: l.employment_status,
+    account_id: l.account_id,
+    status: l.status,
+    approved_at: l.approved_at,
+    rejected_at: l.rejected_at,
+    rejection_reason: l.rejection_reason,
+    cancelled_at: l.cancelled_at,
+    disbursed_at: l.disbursed_at,
+    failure_reason: l.failure_reason,
+    created_at: l.created_at,
+    updated_at: l.updated_at
+  };
+}
+
+async function approveAndDisburseLoan(loan, adminUserId) {
+  if (!loan || loan.status !== "pending") {
+    throw new Error("Loan is not pending");
+  }
+
+  if (!loan.account_id) {
+    throw new Error("Loan has no disbursement account");
+  }
+
+  const { data: account, error: accErr } = await supabase
+    .from("accounts")
+    .select("*")
+    .eq("id", loan.account_id)
+    .eq("user_id", loan.user_id)
+    .maybeSingle();
+
+  if (accErr || !account) throw new Error("Disbursement account not found");
+  if (isSuspendedValue(account.status)) throw new Error("Disbursement account is suspended");
+
+  const { data: balance } = await supabase
+    .from("account_balances")
+    .select("*")
+    .eq("account_id", account.id)
+    .maybeSingle();
+
+  const currentBalance = Number(balance?.available_balance || 0);
+  const loanAmount = Number(loan.amount);
+  const newBalance = Number((currentBalance + loanAmount).toFixed(2));
+
+  if (balance) {
+    const { error: balErr } = await supabase
+      .from("account_balances")
+      .update({
+        available_balance: newBalance,
+        ledger_balance: newBalance,
+        updated_at: new Date().toISOString()
+      })
+      .eq("account_id", account.id);
+    if (balErr) throw new Error("Unable to update balance");
+  } else {
+    const { error: insErr } = await supabase.from("account_balances").insert({
+      account_id: account.id,
+      available_balance: newBalance,
+      ledger_balance: newBalance
+    });
+    if (insErr) throw new Error("Unable to create balance");
+  }
+
+  await supabase.from("transactions").insert({
+    user_id: loan.user_id,
+    account_id: account.id,
+    account_number: account.account_number,
+    amount: loanAmount,
+    type: "Loan Disbursement",
+    direction: "in",
+    description: `Loan disbursement — ${loan.reference}`,
+    status: "completed",
+    reference: loan.reference
+  });
+
+  const nowIso = new Date().toISOString();
+  await supabase
+    .from("loans")
+    .update({
+      status: "approved",
+      approved_at: nowIso,
+      approved_by: adminUserId || null,
+      disbursed_at: nowIso,
+      updated_at: nowIso
+    })
+    .eq("id", loan.id);
+
+  try {
+    await supabase.from("notifications").insert({
+      user_id: loan.user_id,
+      title: "Loan Approved",
+      message: `Your loan of ${formatMoneyForCurrency(loanAmount, loan.currency)} has been approved and deposited into your ${account.account_name || account.account_type} account. Ref: ${loan.reference}`,
+      type: "loan"
+    });
+  } catch (e) { console.error("LOAN APPROVE NOTIFICATION ERROR:", e); }
+
+  return { loan_id: loan.id, new_balance: newBalance };
+}
+
+/* =====================================================
    REWARDS / CASH BACK HELPERS
 ===================================================== */
 
@@ -341,12 +516,6 @@ async function authenticateAdmin(req, res, next) {
 
 /* =====================================================
    UNIFIED OTP SYSTEM
-   Used for: bills, zelle, internal transfer, check deposit
-   Flow:
-     1. Client calls /api/otp/send with { action_type, payload }
-     2. Server stores payload in pending_actions, sends 6-digit code
-     3. Client calls /api/otp/verify with { action_id, code }
-     4. Server executes the action and returns result
 ===================================================== */
 
 async function sendOtpEmail(toEmail, code, subject, bodyHtml) {
@@ -473,7 +642,6 @@ app.post("/api/otp/verify", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Incorrect verification code" });
     }
 
-    // Execute the pending action
     let result = { success: true };
 
     try {
@@ -508,7 +676,7 @@ app.post("/api/otp/verify", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   INTERNAL ACTION EXECUTORS (used by OTP verify)
+   INTERNAL ACTION EXECUTORS
 ===================================================== */
 
 async function executeBillPay(userId, payload) {
@@ -1420,11 +1588,9 @@ app.post("/api/savings/transfer", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   INTERNAL TRANSFER (now requires OTP — see /api/otp/*)
-   Direct call still allowed if no OTP was requested? No — keep OTP-only.
+   INTERNAL TRANSFER
 ===================================================== */
 
-// Old direct endpoint — now warns client to use OTP flow
 app.post("/api/accounts/transfer", authenticate, async (req, res) => {
   return res.status(400).json({
     success: false,
@@ -1565,11 +1731,10 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   PAY BILLS (now requires OTP via /api/otp/send)
+   PAY BILLS
 ===================================================== */
 
 app.post("/api/bills/pay", authenticate, async (req, res) => {
-  // Old direct endpoint — instruct client to use OTP
   return res.status(400).json({
     success: false,
     message: "This endpoint now requires OTP verification. Use /api/otp/send with action_type: 'bill_pay'."
@@ -1577,7 +1742,7 @@ app.post("/api/bills/pay", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   ZELLE (now requires OTP via /api/otp/send)
+   ZELLE
 ===================================================== */
 
 app.post("/api/zelle/send", authenticate, async (req, res) => {
@@ -1588,7 +1753,7 @@ app.post("/api/zelle/send", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   MOBILE CHECK DEPOSIT (now requires OTP)
+   MOBILE CHECK DEPOSIT
 ===================================================== */
 
 app.post("/api/deposits/check", authenticate, async (req, res) => {
@@ -2111,7 +2276,7 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   EXTERNAL TRANSFER (IMF + OTP, unchanged)
+   EXTERNAL TRANSFER
 ===================================================== */
 
 app.post("/api/transfers", authenticate, async (req, res) => {
@@ -2463,6 +2628,7 @@ app.get("/api/admin/stats", authenticateAdmin, async (req, res) => {
     const { count: accounts } = await supabase.from("accounts").select("*", { count: "exact", head: true });
     const { count: pendingWithdrawals } = await supabase.from("withdrawals").select("*", { count: "exact", head: true }).eq("status", "pending");
     const { count: pendingTransfers } = await supabase.from("transfers").select("*", { count: "exact", head: true }).in("status", ["pending", "processing"]);
+    const { count: pendingLoans } = await supabase.from("loans").select("*", { count: "exact", head: true }).eq("status", "pending");
 
     return res.json({
       success: true,
@@ -2470,7 +2636,8 @@ app.get("/api/admin/stats", authenticateAdmin, async (req, res) => {
         users: users || 0,
         accounts: accounts || 0,
         pending_withdrawals: pendingWithdrawals || 0,
-        pending_transfers: pendingTransfers || 0
+        pending_transfers: pendingTransfers || 0,
+        pending_loans: pendingLoans || 0
       }
     });
   } catch (error) {
@@ -2940,6 +3107,421 @@ app.post("/api/admin/verification-codes", authenticate, async (req, res) => {
   } catch (error) {
     console.error("VC POST EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to save verification codes" });
+  }
+});
+
+/* =====================================================
+   LOANS — USER ENDPOINTS
+===================================================== */
+
+app.post("/api/loans/apply", authenticate, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const {
+      amount, term_months, purpose, account_id,
+      monthly_income, employment_status, currency
+    } = req.body || {};
+
+    const loanAmount = Number(amount);
+    const months = Number(term_months);
+
+    if (!Number.isFinite(loanAmount) || loanAmount < LOAN_MIN_AMOUNT || loanAmount > LOAN_MAX_AMOUNT) {
+      return res.status(400).json({
+        success: false,
+        message: `Loan amount must be between ${LOAN_MIN_AMOUNT} and ${LOAN_MAX_AMOUNT}.`
+      });
+    }
+    if (!Number.isFinite(months) || months <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid loan term." });
+    }
+    if (!account_id) {
+      return res.status(400).json({ success: false, message: "Disbursement account is required." });
+    }
+
+    const { data: account, error: accErr } = await supabase
+      .from("accounts")
+      .select("*")
+      .eq("id", account_id)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (accErr || !account) {
+      return res.status(404).json({ success: false, message: "Disbursement account not found." });
+    }
+    if (isSuspendedValue(account.status)) {
+      return res.status(403).json({ success: false, message: "Disbursement account is suspended." });
+    }
+
+    const { data: existingPending } = await supabase
+      .from("loans")
+      .select("id, reference, amount, status")
+      .eq("user_id", userId)
+      .eq("status", "pending")
+      .maybeSingle();
+
+    if (existingPending) {
+      return res.status(409).json({
+        success: false,
+        message: "You already have a loan application being processed. Please hold on.",
+        pending_loan: {
+          id: existingPending.id,
+          reference: existingPending.reference,
+          amount: Number(existingPending.amount)
+        }
+      });
+    }
+
+    const cooldown = await getUserLoanCooldown(userId);
+    if (cooldown.active) {
+      const hoursLeft = Math.ceil((new Date(cooldown.until).getTime() - Date.now()) / (60 * 60 * 1000));
+      return res.status(429).json({
+        success: false,
+        message: `Your previous loan application was rejected. You can apply again in about ${hoursLeft} hour${hoursLeft === 1 ? "" : "s"}.`,
+        cooldown
+      });
+    }
+
+    const terms = calculateLoanTerms(loanAmount, months, LOAN_DEFAULT_APR);
+    const reference = generateReference("LOAN");
+    const finalCurrency = String(currency || account.currency || "USD").trim().toUpperCase();
+
+    const { data: loan, error: insertErr } = await supabase
+      .from("loans")
+      .insert({
+        user_id: userId,
+        reference,
+        amount: loanAmount,
+        currency: finalCurrency,
+        term_months: months,
+        apr: LOAN_DEFAULT_APR,
+        monthly_payment: terms.monthly_payment,
+        total_repay: terms.total_repay,
+        total_interest: terms.total_interest,
+        purpose: String(purpose || "").trim() || null,
+        monthly_income: Number.isFinite(Number(monthly_income)) ? Number(monthly_income) : null,
+        employment_status: String(employment_status || "").trim() || null,
+        account_id: account.id,
+        status: "pending"
+      })
+      .select()
+      .single();
+
+    if (insertErr || !loan) {
+      console.error("LOAN INSERT ERROR:", insertErr);
+      if (insertErr && /one_pending_per_user/i.test(insertErr.message || "")) {
+        return res.status(409).json({
+          success: false,
+          message: "You already have a loan application being processed."
+        });
+      }
+      return res.status(500).json({ success: false, message: "Unable to submit loan application." });
+    }
+
+    try {
+      await supabase.from("notifications").insert({
+        user_id: userId,
+        title: "Loan Application Received",
+        message: `Your loan application for ${formatMoneyForCurrency(loanAmount, finalCurrency)} is being processed. Please hold on.`,
+        type: "loan"
+      });
+    } catch (e) { console.error(e); }
+
+    return res.status(201).json({
+      success: true,
+      message: `Your loan application for ${formatMoneyForCurrency(loanAmount, finalCurrency)} is being processed. Please hold on.`,
+      loan: shapeLoan(loan)
+    });
+  } catch (error) {
+    console.error("LOAN APPLY ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to submit loan application." });
+  }
+});
+
+app.get("/api/loans/mine", authenticate, async (req, res) => {
+  try {
+    const { data: loans, error } = await supabase
+      .from("loans")
+      .select("*")
+      .eq("user_id", req.user.id)
+      .order("created_at", { ascending: false })
+      .limit(25);
+
+    if (error) return res.status(500).json({ success: false, message: "Unable to load loans." });
+
+    const shaped = (loans || []).map(shapeLoan);
+    const pending = shaped.find(l => l.status === "pending") || null;
+    const cooldown = await getUserLoanCooldown(req.user.id);
+
+    return res.json({
+      success: true,
+      loans: shaped,
+      pending_loan: pending,
+      cooldown
+    });
+  } catch (error) {
+    console.error("LOAN MINE ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to load loans." });
+  }
+});
+
+app.get("/api/loans/:id", authenticate, async (req, res) => {
+  try {
+    const { data: loan, error } = await supabase
+      .from("loans")
+      .select("*")
+      .eq("id", req.params.id)
+      .eq("user_id", req.user.id)
+      .maybeSingle();
+
+    if (error || !loan) return res.status(404).json({ success: false, message: "Loan not found." });
+
+    return res.json({ success: true, loan: shapeLoan(loan) });
+  } catch (error) {
+    console.error("LOAN GET ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to load loan." });
+  }
+});
+
+app.post("/api/loans/:id/cancel", authenticate, async (req, res) => {
+  try {
+    const { data: loan } = await supabase
+      .from("loans")
+      .select("id, status")
+      .eq("id", req.params.id)
+      .eq("user_id", req.user.id)
+      .maybeSingle();
+
+    if (!loan) return res.status(404).json({ success: false, message: "Loan not found." });
+    if (loan.status !== "pending") {
+      return res.status(400).json({ success: false, message: "Only pending loans can be cancelled." });
+    }
+
+    await supabase
+      .from("loans")
+      .update({
+        status: "cancelled",
+        cancelled_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", loan.id);
+
+    return res.json({ success: true, message: "Loan application cancelled." });
+  } catch (error) {
+    console.error("LOAN CANCEL ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to cancel loan." });
+  }
+});
+
+/* =====================================================
+   LOANS — ADMIN ENDPOINTS
+===================================================== */
+
+app.get("/api/admin/loans", authenticateAdmin, async (req, res) => {
+  try {
+    const { status } = req.query || {};
+    const statusFilter = String(status || "").trim().toLowerCase();
+    const allowed = ["pending", "approved", "rejected", "cancelled"];
+
+    let query = supabase
+      .from("loans")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(200);
+
+    if (statusFilter && allowed.includes(statusFilter)) {
+      query = query.eq("status", statusFilter);
+    }
+
+    const { data: loans, error } = await query;
+    if (error) return res.status(500).json({ success: false, message: "Unable to load loans." });
+
+    const userIds = [...new Set((loans || []).map(l => l.user_id).filter(Boolean))];
+    const userMap = new Map();
+
+    if (userIds.length) {
+      const { data: profiles } = await supabase
+        .from("profiles")
+        .select("id, first_name, surname, phone, currency")
+        .in("id", userIds);
+      (profiles || []).forEach(p => userMap.set(p.id, p));
+
+      try {
+        for (const uid of userIds) {
+          const { data: authData } = await supabase.auth.admin.getUserById(uid);
+          if (authData?.user) {
+            const existing = userMap.get(uid) || {};
+            userMap.set(uid, { ...existing, email: authData.user.email });
+          }
+        }
+      } catch (e) { console.error("ADMIN LOANS EMAIL LOOKUP ERROR:", e); }
+    }
+
+    const shaped = (loans || []).map(l => {
+      const u = userMap.get(l.user_id) || {};
+      const fullName = `${u.first_name || ""} ${u.surname || ""}`.trim() || "Unnamed User";
+      return {
+        ...shapeLoan(l),
+        user: {
+          id: l.user_id,
+          full_name: fullName,
+          first_name: u.first_name || "",
+          surname: u.surname || "",
+          email: u.email || "No email",
+          phone: u.phone || ""
+        }
+      };
+    });
+
+    const pendingCount = shaped.filter(l => l.status === "pending").length;
+
+    return res.json({ success: true, loans: shaped, pending_count: pendingCount });
+  } catch (error) {
+    console.error("ADMIN LOANS LIST ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to load loans." });
+  }
+});
+
+app.get("/api/admin/loans/pending", authenticateAdmin, async (req, res) => {
+  try {
+    const { data: loans, error } = await supabase
+      .from("loans")
+      .select("*")
+      .eq("status", "pending")
+      .order("created_at", { ascending: true })
+      .limit(200);
+
+    if (error) return res.status(500).json({ success: false, message: "Unable to load pending loans." });
+
+    const userIds = [...new Set((loans || []).map(l => l.user_id).filter(Boolean))];
+    const userMap = new Map();
+
+    if (userIds.length) {
+      const { data: profiles } = await supabase
+        .from("profiles")
+        .select("id, first_name, surname, phone, currency")
+        .in("id", userIds);
+      (profiles || []).forEach(p => userMap.set(p.id, p));
+
+      try {
+        for (const uid of userIds) {
+          const { data: authData } = await supabase.auth.admin.getUserById(uid);
+          if (authData?.user) {
+            const existing = userMap.get(uid) || {};
+            userMap.set(uid, { ...existing, email: authData.user.email });
+          }
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    const shaped = (loans || []).map(l => {
+      const u = userMap.get(l.user_id) || {};
+      const fullName = `${u.first_name || ""} ${u.surname || ""}`.trim() || "Unnamed User";
+      return {
+        ...shapeLoan(l),
+        user: {
+          id: l.user_id,
+          full_name: fullName,
+          first_name: u.first_name || "",
+          surname: u.surname || "",
+          email: u.email || "No email",
+          phone: u.phone || ""
+        }
+      };
+    });
+
+    return res.json({ success: true, loans: shaped, pending_count: shaped.length });
+  } catch (error) {
+    console.error("ADMIN LOANS PENDING ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to load pending loans." });
+  }
+});
+
+app.post("/api/admin/loans/:id/approve", authenticateAdmin, async (req, res) => {
+  try {
+    const loanId = req.params.id;
+
+    const { data: loan, error } = await supabase
+      .from("loans")
+      .select("*")
+      .eq("id", loanId)
+      .maybeSingle();
+
+    if (error || !loan) return res.status(404).json({ success: false, message: "Loan not found." });
+    if (loan.status !== "pending") {
+      return res.status(400).json({
+        success: false,
+        message: `Loan cannot be approved — current status is "${loan.status}".`
+      });
+    }
+
+    const result = await approveAndDisburseLoan(loan, req.user.id);
+
+    return res.json({
+      success: true,
+      message: "Loan approved and funds disbursed.",
+      loan_id: loanId,
+      new_balance: result.new_balance
+    });
+  } catch (error) {
+    console.error("ADMIN LOAN APPROVE ERROR:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Unable to approve loan."
+    });
+  }
+});
+
+app.post("/api/admin/loans/:id/reject", authenticateAdmin, async (req, res) => {
+  try {
+    const loanId = req.params.id;
+    const { reason } = req.body || {};
+    const cleanReason = String(reason || "").trim() || null;
+
+    const { data: loan, error } = await supabase
+      .from("loans")
+      .select("*")
+      .eq("id", loanId)
+      .maybeSingle();
+
+    if (error || !loan) return res.status(404).json({ success: false, message: "Loan not found." });
+    if (loan.status !== "pending") {
+      return res.status(400).json({
+        success: false,
+        message: `Loan cannot be rejected — current status is "${loan.status}".`
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    await supabase
+      .from("loans")
+      .update({
+        status: "rejected",
+        rejected_at: nowIso,
+        rejected_by: req.user.id,
+        rejection_reason: cleanReason,
+        updated_at: nowIso
+      })
+      .eq("id", loan.id);
+
+    try {
+      await supabase.from("notifications").insert({
+        user_id: loan.user_id,
+        title: "Loan Application Rejected",
+        message: cleanReason
+          ? `Your loan application was rejected: ${cleanReason}. You can apply again in 24 hours.`
+          : `Your loan application was rejected. You can apply again in 24 hours.`,
+        type: "loan"
+      });
+    } catch (e) { console.error("LOAN REJECT NOTIFICATION ERROR:", e); }
+
+    return res.json({
+      success: true,
+      message: "Loan rejected. User is now in a 24-hour cooldown.",
+      loan_id: loanId
+    });
+  } catch (error) {
+    console.error("ADMIN LOAN REJECT ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to reject loan." });
   }
 });
 
