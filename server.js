@@ -1806,6 +1806,188 @@ app.post("/api/profile/update-phone", authenticate, async (req, res) => {
   }
 });
 
+
+/* =====================================================
+   CHANGE LOGIN PASSWORD (with email OTP)
+===================================================== */
+
+app.post("/api/auth/change-password/send-otp", authenticate, async (req, res) => {
+  try {
+    const { current_password, new_password } = req.body || {};
+    const cleanCurrent = String(current_password || "");
+    const cleanNew = String(new_password || "");
+
+    if (!cleanCurrent) {
+      return res.status(400).json({ success: false, message: "Current password is required." });
+    }
+    if (cleanNew.length < 8) {
+      return res.status(400).json({ success: false, message: "New password must be at least 8 characters." });
+    }
+    if (cleanCurrent === cleanNew) {
+      return res.status(400).json({ success: false, message: "New password must be different from current password." });
+    }
+
+    const email = req.user.email;
+    if (!email) {
+      return res.status(400).json({ success: false, message: "Unable to identify your email." });
+    }
+
+    // Verify current password before sending OTP
+    const authClient = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_ANON_KEY,
+      { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } }
+    );
+
+    const { data: signInData, error: signInError } = await authClient.auth.signInWithPassword({
+      email,
+      password: cleanCurrent
+    });
+
+    if (signInError || !signInData?.user) {
+      return res.status(401).json({ success: false, message: "Current password is incorrect." });
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+    const expiresAt = new Date(Date.now() + CODE_EXPIRY).toISOString();
+
+    const { data: pending, error: insertErr } = await supabase.from("pending_actions").insert({
+      user_id: req.user.id,
+      action_type: "password_change",
+      payload: { new_password: cleanNew },
+      description: "Change login password",
+      code_hash: codeHash,
+      expires_at: expiresAt,
+      attempts: 0,
+      status: "pending"
+    }).select().single();
+
+    if (insertErr || !pending) {
+      console.error("PASSWORD OTP INSERT ERROR:", insertErr);
+      return res.status(500).json({ success: false, message: "Unable to create password verification." });
+    }
+
+    await sendOtpEmail(
+      email,
+      code,
+      "CredMarkOne — Confirm your password change",
+      `<div style="font-family:Arial,sans-serif;line-height:1.6;">
+        <h2>CredMarkOne</h2>
+        <p>You requested to change your login password. Enter this 6-digit code to confirm:</p>
+        <div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</div>
+        <p>This code expires in 10 minutes. If you did not request this, please contact support immediately.</p>
+      </div>`
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Verification code sent to your email.",
+      action_id: pending.id,
+      expires_at: expiresAt
+    });
+  } catch (error) {
+    console.error("PASSWORD OTP SEND ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to send verification code." });
+  }
+});
+
+app.post("/api/auth/change-password/verify", authenticate, async (req, res) => {
+  try {
+    const { action_id, code, current_password, new_password } = req.body || {};
+    if (!action_id || !code) {
+      return res.status(400).json({ success: false, message: "Action ID and verification code are required." });
+    }
+
+    const cleanCode = String(code).trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({ success: false, message: "Code must be 6 digits." });
+    }
+
+    const { data: pending, error: fetchErr } = await supabase
+      .from("pending_actions")
+      .select("*")
+      .eq("id", action_id)
+      .eq("user_id", req.user.id)
+      .eq("action_type", "password_change")
+      .maybeSingle();
+
+    if (fetchErr || !pending) {
+      return res.status(404).json({ success: false, message: "Verification not found." });
+    }
+    if (pending.status === "completed") {
+      return res.status(400).json({ success: false, message: "This verification has already been completed." });
+    }
+    if (pending.status === "failed") {
+      return res.status(400).json({ success: false, message: "This verification has already failed." });
+    }
+    if (Number(pending.attempts) >= 5) {
+      return res.status(429).json({ success: false, message: "Too many attempts. Please request a new code." });
+    }
+    if (Date.now() > new Date(pending.expires_at).getTime()) {
+      return res.status(400).json({ success: false, message: "Verification code has expired." });
+    }
+
+    const submittedHash = crypto.createHash("sha256").update(cleanCode).digest("hex");
+    if (submittedHash !== pending.code_hash) {
+      await supabase.from("pending_actions").update({ attempts: Number(pending.attempts) + 1 }).eq("id", pending.id);
+      return res.status(400).json({ success: false, message: "Incorrect verification code." });
+    }
+
+    // Re-verify current password (defense-in-depth)
+    const email = req.user.email;
+    const authClient = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_ANON_KEY,
+      { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } }
+    );
+
+    if (current_password) {
+      const { data: checkSignIn, error: checkSignInErr } = await authClient.auth.signInWithPassword({
+        email,
+        password: String(current_password)
+      });
+      if (checkSignInErr || !checkSignIn?.user) {
+        return res.status(401).json({ success: false, message: "Current password is incorrect." });
+      }
+    }
+
+    const finalNewPassword = String(new_password || pending.payload?.new_password || "");
+    if (finalNewPassword.length < 8) {
+      return res.status(400).json({ success: false, message: "New password must be at least 8 characters." });
+    }
+
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(req.user.id, {
+      password: finalNewPassword
+    });
+
+    if (updateErr) {
+      console.error("PASSWORD UPDATE ERROR:", updateErr);
+      await supabase.from("pending_actions").update({ status: "failed" }).eq("id", pending.id);
+      return res.status(500).json({ success: false, message: "Unable to update password. Please try again." });
+    }
+
+    await supabase.from("pending_actions").update({
+      status: "completed",
+      completed_at: new Date().toISOString()
+    }).eq("id", pending.id);
+
+    try {
+      await supabase.from("notifications").insert({
+        user_id: req.user.id,
+        title: "Password Changed",
+        message: "Your CredMarkOne login password was updated successfully.",
+        type: "security"
+      });
+    } catch (e) { console.error(e); }
+
+    return res.json({ success: true, message: "Password updated successfully." });
+  } catch (error) {
+    console.error("PASSWORD OTP VERIFY ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to update password." });
+  }
+});
+
 /* =====================================================
    STATEMENTS
 ===================================================== */
