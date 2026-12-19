@@ -1808,6 +1808,156 @@ app.post("/api/profile/update-phone", authenticate, async (req, res) => {
 
 
 /* =====================================================
+   FORGOT PASSWORD (email OTP + reset)
+===================================================== */
+
+app.post("/api/auth/forgot-password/send-otp", async (req, res) => {
+  try {
+    const { email } = req.body || {};
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid email address." });
+    }
+
+    // Look up the auth user by email
+    let targetUser = null;
+    try {
+      for (let page = 1; page <= 20; page++) {
+        const { data: pageData, error: listErr } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+        if (listErr) break;
+        const users = pageData?.users || [];
+        const found = users.find(u => String(u.email || "").toLowerCase() === cleanEmail);
+        if (found) { targetUser = found; break; }
+        if (users.length < 1000) break;
+      }
+    } catch (e) {
+      console.error("FORGOT PASSWORD USER LOOKUP ERROR:", e);
+    }
+
+    if (!targetUser) {
+      return res.status(404).json({ success: false, message: "No account found with that email." });
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+    const expiresAt = new Date(Date.now() + CODE_EXPIRY).toISOString();
+
+    const { data: pending, error: insertErr } = await supabase.from("pending_actions").insert({
+      user_id: targetUser.id,
+      action_type: "password_reset",
+      payload: { email: cleanEmail },
+      description: "Forgot password reset",
+      code_hash: codeHash,
+      expires_at: expiresAt,
+      attempts: 0,
+      status: "pending"
+    }).select().single();
+
+    if (insertErr || !pending) {
+      console.error("FORGOT PASSWORD OTP INSERT ERROR:", insertErr);
+      return res.status(500).json({ success: false, message: "Unable to create reset verification." });
+    }
+
+    await sendOtpEmail(
+      cleanEmail,
+      code,
+      "CredMarkOne — Reset your password",
+      `<div style="font-family:Arial,sans-serif;line-height:1.6;">
+        <h2>CredMarkOne</h2>
+        <p>You requested a password reset. Enter this 6-digit code to confirm and choose a new password:</p>
+        <div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</div>
+        <p>This code expires in 10 minutes. If you did not request this, you can ignore this email.</p>
+      </div>`
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Verification code sent to your email.",
+      action_id: pending.id,
+      expires_at: expiresAt
+    });
+  } catch (error) {
+    console.error("FORGOT PASSWORD SEND ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to send verification code." });
+  }
+});
+
+app.post("/api/auth/forgot-password/verify", async (req, res) => {
+  try {
+    const { action_id, code, new_password } = req.body || {};
+    if (!action_id || !code) {
+      return res.status(400).json({ success: false, message: "Action ID and verification code are required." });
+    }
+    const cleanCode = String(code).trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({ success: false, message: "Code must be 6 digits." });
+    }
+    const cleanNew = String(new_password || "");
+    if (cleanNew.length < 8) {
+      return res.status(400).json({ success: false, message: "New password must be at least 8 characters." });
+    }
+
+    const { data: pending, error: fetchErr } = await supabase
+      .from("pending_actions")
+      .select("*")
+      .eq("id", action_id)
+      .eq("action_type", "password_reset")
+      .maybeSingle();
+
+    if (fetchErr || !pending) {
+      return res.status(404).json({ success: false, message: "Verification not found." });
+    }
+    if (pending.status === "completed") {
+      return res.status(400).json({ success: false, message: "This verification has already been completed." });
+    }
+    if (pending.status === "failed") {
+      return res.status(400).json({ success: false, message: "This verification has already failed." });
+    }
+    if (Number(pending.attempts) >= 5) {
+      return res.status(429).json({ success: false, message: "Too many attempts. Please request a new code." });
+    }
+    if (Date.now() > new Date(pending.expires_at).getTime()) {
+      return res.status(400).json({ success: false, message: "Verification code has expired." });
+    }
+
+    const submittedHash = crypto.createHash("sha256").update(cleanCode).digest("hex");
+    if (submittedHash !== pending.code_hash) {
+      await supabase.from("pending_actions").update({ attempts: Number(pending.attempts) + 1 }).eq("id", pending.id);
+      return res.status(400).json({ success: false, message: "Incorrect verification code." });
+    }
+
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(pending.user_id, {
+      password: cleanNew
+    });
+
+    if (updateErr) {
+      console.error("FORGOT PASSWORD UPDATE ERROR:", updateErr);
+      await supabase.from("pending_actions").update({ status: "failed" }).eq("id", pending.id);
+      return res.status(500).json({ success: false, message: "Unable to update password." });
+    }
+
+    await supabase.from("pending_actions").update({
+      status: "completed",
+      completed_at: new Date().toISOString()
+    }).eq("id", pending.id);
+
+    try {
+      await supabase.from("notifications").insert({
+        user_id: pending.user_id,
+        title: "Password Reset",
+        message: "Your CredMarkOne password was reset successfully.",
+        type: "security"
+      });
+    } catch (e) { console.error(e); }
+
+    return res.json({ success: true, message: "Password reset successfully." });
+  } catch (error) {
+    console.error("FORGOT PASSWORD VERIFY ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to reset password." });
+  }
+});
+
+/* =====================================================
    CHANGE LOGIN PASSWORD (with email OTP)
 ===================================================== */
 
