@@ -960,9 +960,19 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     try {
       const { recipient_name, recipient_bank_name, recipient_swift_code, recipient_routing_number, recipient_account_number, amount, description } = req.body || {};
 
-      if (!recipient_name || !recipient_bank_name || !recipient_swift_code || !recipient_routing_number || !recipient_account_number || amount === undefined || amount === null) {
-        return res.status(400).json({ success: false, message: "All recipient banking details and amount are required" });
-      }
+      const hasSwift = !!String(recipient_swift_code || "").trim();
+const hasRouting = !!String(recipient_routing_number || "").trim();
+
+if (
+  !recipient_name ||
+  !recipient_bank_name ||
+  !recipient_account_number ||
+  (!hasSwift && !hasRouting) ||   // must have AT LEAST ONE of SWIFT or routing
+  amount === undefined ||
+  amount === null
+) {
+  return res.status(400).json({ success: false, message: "All recipient banking details and amount are required" });
+}
 
       const transferAmount = Number(amount);
       if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid transfer amount" });
