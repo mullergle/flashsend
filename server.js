@@ -13,6 +13,9 @@ const CODE_EXPIRY = 10 * 60 * 1000;
 const SEND_TRANSFER_OTP_EMAIL = true;
 const MAX_ACCOUNTS_PER_USER = 3;
 
+const MAX_FAILED_LOGINS = 5;
+const LOGIN_LOCK_MINUTES = 15;
+
 /* =====================================================
    VERIFICATION / REGISTRATION CONFIG
 ===================================================== */
