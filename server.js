@@ -13,7 +13,7 @@ const CODE_EXPIRY = 10 * 60 * 1000;
 const SEND_TRANSFER_OTP_EMAIL = true;
 
 /* =====================================================
-   EMAIL CONFIG — blockvest.sbs (verified on Resend)
+   EMAIL CONFIG — blockvest.sbs
 ===================================================== */
 
 const MAIL_FROM = "Icon best veiw <noreply@blockvest.sbs>";
@@ -39,7 +39,7 @@ app.use(cors({
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"]
 }));
-app.use(express.json({ limit: "6mb" }));
+app.use(express.json({ limit: "8mb" }));
 
 /* =====================================================
    BASIC
@@ -143,8 +143,27 @@ async function cleanupRegistration(userId, accountId = null) {
   try { await supabase.from("customer_addresses").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("customer_consents").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("notifications").delete().eq("user_id", userId); } catch (e) {}
+  try { await supabase.from("pending_registrations").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("profiles").delete().eq("id", userId); } catch (e) {}
   try { await supabase.auth.admin.deleteUser(userId); } catch (e) {}
+}
+
+/* =====================================================
+   CHECK IF USER IS SUSPENDED (any checking account)
+===================================================== */
+
+async function isUserSuspended(userId) {
+  try {
+    const { data: accounts } = await supabase
+      .from("accounts")
+      .select("status")
+      .eq("user_id", userId);
+
+    if (!accounts || accounts.length === 0) return false;
+    return accounts.some(a => String(a.status || "").toLowerCase() === "suspended");
+  } catch (e) {
+    return false;
+  }
 }
 
 /* =====================================================
@@ -221,14 +240,22 @@ async function authenticateAdmin(req, res, next) {
 }
 
 /* =====================================================
-   AUTH — REGISTER
+   AUTH — REGISTER (queues pending registration)
 ===================================================== */
 
 app.post("/api/auth/register", async (req, res) => {
   let createdUserId = null;
   let createdAccountId = null;
+
   try {
-    const { fname, sname, email, ssn, phone, pass, cpass, country, state, city, address, terms, currency } = req.body || {};
+    const {
+      fname, sname, email, ssn, phone, pass, cpass,
+      country, state, city, address, terms, currency,
+      citizenship, verification_method,
+      face_verified, face_image,
+      id_front_image, id_back_image
+    } = req.body || {};
+
     const cleanEmail = String(email || "").trim().toLowerCase();
     const cleanFirstName = String(fname || "").trim();
     const cleanSurname = String(sname || "").trim();
@@ -238,6 +265,7 @@ app.post("/api/auth/register", async (req, res) => {
     const cleanCity = String(city || "").trim();
     const cleanAddress = String(address || "").trim();
     const cleanCurrency = String(currency || "USD").trim().toUpperCase();
+    const cleanCitizenship = String(citizenship || "us_citizen").trim();
 
     if (!cleanFirstName || !cleanSurname || !cleanEmail || !cleanPhone || !pass || !cpass || !cleanCountry || !cleanState || !cleanCity || !cleanAddress) {
       return res.status(400).json({ success: false, message: "All required fields must be provided" });
@@ -246,42 +274,132 @@ app.post("/api/auth/register", async (req, res) => {
     if (pass !== cpass) return res.status(400).json({ success: false, message: "Passwords do not match" });
     if (String(pass).length < 8) return res.status(400).json({ success: false, message: "Password must be at least 8 characters" });
 
-    const { data: authData, error: authError } = await supabase.auth.admin.createUser({ email: cleanEmail, password: pass, email_confirm: true });
+    const { data: authData, error: authError } = await supabase.auth.admin.createUser({
+      email: cleanEmail, password: pass, email_confirm: true
+    });
     if (authError || !authData?.user) return res.status(400).json({ success: false, message: authError?.message || "Unable to create account" });
     createdUserId = authData.user.id;
 
     const { error: profileError } = await supabase.from("profiles").insert({
-      id: createdUserId, first_name: cleanFirstName, surname: cleanSurname, phone: cleanPhone,
-      ssn: ssn ? String(ssn).trim() : null, is_admin: false, currency: cleanCurrency
+      id: createdUserId,
+      first_name: cleanFirstName,
+      surname: cleanSurname,
+      phone: cleanPhone,
+      ssn: ssn ? String(ssn).trim() : null,
+      is_admin: false,
+      currency: cleanCurrency
     });
-    if (profileError) { await cleanupRegistration(createdUserId); return res.status(500).json({ success: false, message: "Unable to create customer profile", error: profileError.message }); }
+    if (profileError) {
+      await cleanupRegistration(createdUserId);
+      return res.status(500).json({ success: false, message: "Unable to create customer profile", error: profileError.message });
+    }
 
-    const { error: addressError } = await supabase.from("customer_addresses").insert({ user_id: createdUserId, country: cleanCountry, state: cleanState, city: cleanCity, house_address: cleanAddress });
-    if (addressError) { await cleanupRegistration(createdUserId); return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message }); }
+    const { error: addressError } = await supabase.from("customer_addresses").insert({
+      user_id: createdUserId, country: cleanCountry, state: cleanState, city: cleanCity, house_address: cleanAddress
+    });
+    if (addressError) {
+      await cleanupRegistration(createdUserId);
+      return res.status(500).json({ success: false, message: "Unable to save customer address", error: addressError.message });
+    }
 
     const accountNumber = await generateAccountNumber();
-    const { data: account, error: accountError } = await supabase.from("accounts").insert({ user_id: createdUserId, account_number: accountNumber, account_type: "checking", currency: cleanCurrency, status: "active" }).select().single();
-    if (accountError || !account) { await cleanupRegistration(createdUserId); return res.status(500).json({ success: false, message: "Unable to create bank account", error: accountError?.message }); }
+    const { data: account, error: accountError } = await supabase.from("accounts").insert({
+      user_id: createdUserId, account_number: accountNumber, account_type: "checking", currency: cleanCurrency, status: "active"
+    }).select().single();
+    if (accountError || !account) {
+      await cleanupRegistration(createdUserId);
+      return res.status(500).json({ success: false, message: "Unable to create bank account", error: accountError?.message });
+    }
     createdAccountId = account.id;
 
-    const { error: balanceError } = await supabase.from("account_balances").insert({ account_id: account.id, available_balance: 0, ledger_balance: 0 });
-    if (balanceError) { await cleanupRegistration(createdUserId, createdAccountId); return res.status(500).json({ success: false, message: "Unable to create account balance", error: balanceError.message }); }
+    const { error: balanceError } = await supabase.from("account_balances").insert({
+      account_id: account.id, available_balance: 0, ledger_balance: 0
+    });
+    if (balanceError) {
+      await cleanupRegistration(createdUserId, createdAccountId);
+      return res.status(500).json({ success: false, message: "Unable to create account balance", error: balanceError.message });
+    }
 
     try {
       const cardDetails = generateCardDetails();
       await supabase.from("cards").insert({
-        user_id: createdUserId, account_id: account.id, card_number: cardDetails.card_number,
-        last_four: cardDetails.last_four, expiry_month: cardDetails.expiry_month, expiry_year: cardDetails.expiry_year,
+        user_id: createdUserId, account_id: account.id,
+        card_number: cardDetails.card_number, last_four: cardDetails.last_four,
+        expiry_month: cardDetails.expiry_month, expiry_year: cardDetails.expiry_year,
         cvv: cardDetails.cvv, card_type: "debit", brand: "Visa", status: "active", balance: 0
       });
-    } catch (e) { console.error(e); }
+    } catch (e) { console.error("CARD CREATE ERROR:", e); }
 
     try { await supabase.from("budgets").insert({ user_id: createdUserId, monthly_limit: 5000.00 }); } catch (e) {}
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "terms", version: "1.0" }); } catch (e) {}
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "privacy", version: "1.0" }); } catch (e) {}
-    try { await supabase.from("notifications").insert({ user_id: createdUserId, title: `Welcome to ${MAIL_BRAND}`, message: `Your ${MAIL_BRAND} account has been created successfully.`, type: "account" }); } catch (e) {}
 
-    return res.status(201).json({ success: true, message: "Registration successful", user_id: createdUserId, account_number: accountNumber, user: { id: createdUserId, email: cleanEmail } });
+    // Upload verification images
+    const savedImages = { face_image_url: null, id_front_url: null, id_back_url: null };
+
+    async function uploadDataUrl(dataUrl, prefix) {
+      if (!dataUrl || typeof dataUrl !== "string") return null;
+      const match = dataUrl.match(/^data:(image\/jpeg|image\/jpg|image\/png|image\/webp);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) return null;
+      const extMap = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp" };
+      const ext = extMap[match[1]];
+      const contentType = match[1] === "image/jpg" ? "image/jpeg" : match[1];
+      const buffer = Buffer.from(match[2], "base64");
+      if (!buffer.length) return null;
+      if (buffer.length > 4 * 1024 * 1024) return null;
+
+      const path = `registrations/${createdUserId}/${prefix}-${Date.now()}.${ext}`;
+      const { error: uploadError } = await supabase.storage
+        .from(PROFILE_PHOTO_BUCKET)
+        .upload(path, buffer, { contentType, upsert: false });
+      if (uploadError) { console.error("UPLOAD ERROR:", uploadError); return null; }
+
+      const { data: signed } = await supabase.storage
+        .from(PROFILE_PHOTO_BUCKET)
+        .createSignedUrl(path, 60 * 60 * 24 * 7);
+      return signed?.signedUrl || null;
+    }
+
+    try {
+      if (face_image) savedImages.face_image_url = await uploadDataUrl(face_image, "face");
+      if (id_front_image) savedImages.id_front_url = await uploadDataUrl(id_front_image, "id-front");
+      if (id_back_image) savedImages.id_back_url = await uploadDataUrl(id_back_image, "id-back");
+    } catch (e) { console.error("IMAGE UPLOAD EXCEPTION:", e); }
+
+    const { error: pendingError } = await supabase.from("pending_registrations").insert({
+      user_id: createdUserId,
+      full_name: `${cleanFirstName} ${cleanSurname}`.trim(),
+      first_name: cleanFirstName,
+      surname: cleanSurname,
+      email: cleanEmail,
+      phone: cleanPhone,
+      country: cleanCountry,
+      citizenship: cleanCitizenship,
+      ssn: ssn ? String(ssn).trim() : null,
+      face_verified: !!face_verified,
+      face_image_url: savedImages.face_image_url,
+      id_front_url: savedImages.id_front_url,
+      id_back_url: savedImages.id_back_url,
+      status: "pending"
+    });
+    if (pendingError) console.error("PENDING REGISTRATION INSERT ERROR:", pendingError);
+
+    try {
+      await supabase.from("notifications").insert({
+        user_id: createdUserId,
+        title: `Welcome to ${MAIL_BRAND}`,
+        message: `Your ${MAIL_BRAND} account has been created and is awaiting verification.`,
+        type: "account"
+      });
+    } catch (e) {}
+
+    return res.status(201).json({
+      success: true,
+      message: "Registration successful. Your account is pending verification.",
+      user_id: createdUserId,
+      account_number: accountNumber,
+      user: { id: createdUserId, email: cleanEmail }
+    });
   } catch (error) {
     if (createdUserId) await cleanupRegistration(createdUserId, createdAccountId);
     return res.status(500).json({ success: false, message: error.message || "Unable to complete registration" });
@@ -289,7 +407,7 @@ app.post("/api/auth/register", async (req, res) => {
 });
 
 /* =====================================================
-   AUTH — LOGIN
+   AUTH — LOGIN (blocks pending/rejected registrations)
 ===================================================== */
 
 app.post("/api/auth/login", async (req, res) => {
@@ -298,9 +416,39 @@ app.post("/api/auth/login", async (req, res) => {
     const cleanEmail = String(email || "").trim().toLowerCase();
     if (!cleanEmail || !password) return res.status(400).json({ success: false, message: "Email and password are required" });
 
-    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+    });
     const { data, error } = await authClient.auth.signInWithPassword({ email: cleanEmail, password });
     if (error || !data?.user || !data?.session) return res.status(401).json({ success: false, message: "Invalid email or password" });
+
+    // Block login if registration is pending / rejected
+    try {
+      const { data: reg } = await supabase
+        .from("pending_registrations")
+        .select("status, rejection_reason")
+        .eq("user_id", data.user.id)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (reg) {
+        if (String(reg.status).toLowerCase() === "pending") {
+          return res.status(403).json({
+            success: false,
+            code: "REGISTRATION_PENDING",
+            message: "Your account is currently under review. We will notify you once verified."
+          });
+        }
+        if (String(reg.status).toLowerCase() === "rejected") {
+          return res.status(403).json({
+            success: false,
+            code: "REGISTRATION_REJECTED",
+            message: `Your registration was not approved.${reg.rejection_reason ? " Reason: " + reg.rejection_reason : ""}`
+          });
+        }
+      }
+    } catch (e) { /* non-fatal */ }
 
     const { data: profile, error: profileError } = await supabase.from("profiles")
       .select("id, first_name, surname, phone, is_admin, avatar_path, savings_pin_hash, currency")
@@ -396,12 +544,12 @@ app.post("/api/auth/forgot-password/send-otp", async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid email address." });
     }
 
-    // Optional check: ensure user exists in auth
+    // Confirm user exists
     try {
       const { data: list } = await supabase.auth.admin.listUsers();
       const found = (list?.users || []).find(u => String(u.email || "").toLowerCase() === cleanEmail);
       if (!found) return res.status(404).json({ success: false, message: "No account found with that email." });
-    } catch (e) { /* non-fatal */ }
+    } catch (e) {}
 
     const code = crypto.randomInt(100000, 1000000).toString();
     const codeHash = crypto.createHash("sha256").update(code).digest("hex");
@@ -410,10 +558,7 @@ app.post("/api/auth/forgot-password/send-otp", async (req, res) => {
     const { data: action, error: actionError } = await supabase.from("password_reset_otps").insert({
       email: cleanEmail, code_hash: codeHash, expires_at: expiresAt, attempts: 0
     }).select().single();
-
-    if (actionError || !action) {
-      return res.status(500).json({ success: false, message: "Unable to create password reset request." });
-    }
+    if (actionError || !action) return res.status(500).json({ success: false, message: "Unable to create password reset request." });
 
     await sendOtpEmail({
       to: cleanEmail,
@@ -448,7 +593,6 @@ app.post("/api/auth/forgot-password/verify", async (req, res) => {
       return res.status(401).json({ success: false, message: "Incorrect verification code." });
     }
 
-    // Find user by email
     const { data: list } = await supabase.auth.admin.listUsers();
     const target = (list?.users || []).find(u => String(u.email || "").toLowerCase() === String(row.email || "").toLowerCase());
     if (!target) return res.status(404).json({ success: false, message: "Account not found." });
@@ -457,7 +601,6 @@ app.post("/api/auth/forgot-password/verify", async (req, res) => {
     if (updErr) return res.status(500).json({ success: false, message: updErr.message || "Unable to update password." });
 
     await supabase.from("password_reset_otps").update({ used_at: new Date().toISOString() }).eq("id", action_id);
-
     return res.json({ success: true, message: "Password reset successful." });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to reset password." });
@@ -474,7 +617,9 @@ app.post("/api/auth/change-password/send-otp", authenticate, async (req, res) =>
     if (!current_password) return res.status(400).json({ success: false, message: "Current password is required." });
     if (!new_password || String(new_password).length < 8) return res.status(400).json({ success: false, message: "New password must be at least 8 characters." });
 
-    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+    });
     const { data: signIn, error: signInError } = await authClient.auth.signInWithPassword({ email: req.user.email, password: current_password });
     if (signInError || !signIn?.user) return res.status(401).json({ success: false, message: "Current password is incorrect." });
 
@@ -520,9 +665,10 @@ app.post("/api/auth/change-password/verify", authenticate, async (req, res) => {
       return res.status(401).json({ success: false, message: "Incorrect verification code." });
     }
 
-    // Optional re-verify current password if provided
     if (current_password) {
-      const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+      const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+      });
       const { error: signInError } = await authClient.auth.signInWithPassword({ email: req.user.email, password: current_password });
       if (signInError) return res.status(401).json({ success: false, message: "Current password is incorrect." });
     }
@@ -531,7 +677,6 @@ app.post("/api/auth/change-password/verify", authenticate, async (req, res) => {
     if (updErr) return res.status(500).json({ success: false, message: updErr.message || "Unable to update password." });
 
     await supabase.from("password_change_otps").update({ used_at: new Date().toISOString() }).eq("id", action_id);
-
     return res.json({ success: true, message: "Password updated successfully." });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to update password." });
@@ -595,19 +740,17 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
     }
     if (!password) return res.status(400).json({ success: false, message: "Password is required to confirm." });
 
-    // Re-verify login password
-    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+    const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+    });
     const { error: signInError } = await authClient.auth.signInWithPassword({ email: req.user.email, password });
     if (signInError) return res.status(401).json({ success: false, message: "Incorrect password." });
 
-    // Check existing accounts
     const { data: existing } = await supabase.from("accounts").select("account_type").eq("user_id", req.user.id);
     const existingTypes = (existing || []).map(a => String(a.account_type || "").toLowerCase());
     if (existingTypes.includes(type)) {
       return res.status(400).json({ success: false, message: `You already have a ${type} account.` });
     }
-
-    // Optional limit: checking + savings + current (3 total)
     if (existingTypes.length >= 3) {
       return res.status(400).json({ success: false, message: "You've reached the maximum number of accounts." });
     }
@@ -621,8 +764,7 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
       account_number: accountNumber,
       account_type: type,
       account_name: name || (type === "savings" ? "Savings" : "Current"),
-      currency,
-      status: "active"
+      currency, status: "active"
     }).select().single();
 
     if (createErr || !account) {
@@ -642,7 +784,6 @@ app.post("/api/accounts/open", authenticate, async (req, res) => {
 
     return res.status(201).json({ success: true, message: `${type} account opened`, account });
   } catch (error) {
-    console.error("OPEN ACCOUNT EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to open account." });
   }
 });
@@ -739,6 +880,11 @@ app.post("/api/savings/transfer", authenticate, async (req, res) => {
     const transferAmount = Number(amount);
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid amount" });
 
+    // SUSPENDED ACCOUNT BLOCK
+    if (await isUserSuspended(userId)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", userId);
     const checkingAcc = accounts.find(a => String(a.account_type || "").toLowerCase() === "checking");
     const savingsAcc = accounts.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
@@ -818,7 +964,6 @@ app.get("/api/transactions", authenticate, async (req, res) => {
 
 app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
   try {
-    // Optional: derive upcoming from pending/scheduled transactions if your schema supports it
     const { data } = await supabase.from("transactions")
       .select("*").eq("user_id", req.user.id).eq("status", "pending")
       .order("created_at", { ascending: false }).limit(10);
@@ -830,7 +975,6 @@ app.get("/api/transactions/upcoming", authenticate, async (req, res) => {
       amount: tx.direction === "in" ? Math.abs(Number(tx.amount)) : -Math.abs(Number(tx.amount)),
       created_at: tx.created_at
     }));
-
     return res.json({ success: true, upcoming });
   } catch (error) {
     return res.json({ success: true, upcoming: [] });
@@ -899,10 +1043,14 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       recipient_account_number, amount, description
     } = req.body || {};
 
+    // SUSPENDED ACCOUNT BLOCK — before anything else
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const hasSwift = !!String(recipient_swift_code || "").trim();
     const hasRouting = !!String(recipient_routing_number || "").trim();
 
-    // Accept EITHER swift (international) OR routing (US)
     if (!recipient_name || !recipient_bank_name || !recipient_account_number || (!hasSwift && !hasRouting) || amount === undefined || amount === null) {
       return res.status(400).json({ success: false, message: "All recipient banking details and amount are required" });
     }
@@ -996,6 +1144,11 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     const { transfer_id, code } = req.body || {};
     if (!transfer_id || !code) return res.status(400).json({ success: false, message: "Transfer ID and verification code are required" });
 
+    // SUSPENDED ACCOUNT BLOCK — right at verify stage too
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const verificationCode = String(code).trim();
     if (!/^\d{6}$/.test(verificationCode)) return res.status(400).json({ success: false, message: "Verification code must be 6 digits" });
 
@@ -1013,14 +1166,19 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return res.status(400).json({ success: false, message: "Verification code has expired" });
 
     const submittedHash = crypto.createHash("sha256").update(verificationCode).digest("hex");
-    const codeMatches = submittedHash === verification.code_hash;
-    if (!codeMatches) {
+    if (submittedHash !== verification.code_hash) {
       await supabase.from("transfer_verifications").update({ attempts: Number(verification.attempts) + 1 }).eq("id", verification.id);
       return res.status(400).json({ success: false, message: "Incorrect verification code" });
     }
 
     const now = new Date().toISOString();
-    const { data: senderAcc } = await supabase.from("accounts").select("id").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
+    const { data: senderAcc } = await supabase.from("accounts").select("id, status").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
+
+    // Extra check: account itself suspended
+    if (senderAcc && String(senderAcc.status || "").toLowerCase() === "suspended") {
+      return res.status(403).json({ success: false, message: "Transfer failed, pls contact support service." });
+    }
+
     const { data: senderBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", senderAcc.id).maybeSingle();
 
     await supabase.from("account_balances").update({
@@ -1068,6 +1226,11 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Please enter a valid 6-digit IMF code." });
     }
 
+    // SUSPENDED ACCOUNT BLOCK — right at IMF step too
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const { data: row, error: rowError } = await supabase.from("verification_codes")
       .select("code, require_verification").eq("code_type", "imf").maybeSingle();
 
@@ -1090,6 +1253,11 @@ app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
 
 app.post("/api/otp/send", authenticate, async (req, res) => {
   try {
+    // SUSPENDED ACCOUNT BLOCK
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const { action_type, payload, description } = req.body || {};
     if (!action_type) return res.status(400).json({ success: false, message: "action_type is required" });
 
@@ -1100,7 +1268,6 @@ app.post("/api/otp/send", authenticate, async (req, res) => {
     const { data: action, error } = await supabase.from("action_otps").insert({
       user_id: req.user.id, action_type, payload: payload || {}, code_hash: codeHash, expires_at: expiresAt, attempts: 0
     }).select().single();
-
     if (error || !action) return res.status(500).json({ success: false, message: "Unable to create OTP." });
 
     await sendOtpEmail({
@@ -1124,6 +1291,11 @@ app.post("/api/otp/verify", authenticate, async (req, res) => {
     if (!action_id || !code) return res.status(400).json({ success: false, message: "Action ID and code are required." });
     if (!/^\d{6}$/.test(String(code).trim())) return res.status(400).json({ success: false, message: "Enter a valid 6-digit code." });
 
+    // SUSPENDED ACCOUNT BLOCK
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const { data: action } = await supabase.from("action_otps").select("*").eq("id", action_id).eq("user_id", req.user.id).maybeSingle();
     if (!action) return res.status(404).json({ success: false, message: "OTP request not found." });
     if (action.verified_at) return res.status(400).json({ success: false, message: "This code has already been used." });
@@ -1139,7 +1311,6 @@ app.post("/api/otp/verify", authenticate, async (req, res) => {
     const type = action.action_type;
     let receipt = {};
 
-    // Perform the actual action
     if (type === "internal_transfer") {
       const { from_account_id, to_account_id, amount, memo } = payload;
       const amt = Number(amount);
@@ -1214,10 +1385,8 @@ app.post("/api/otp/verify", authenticate, async (req, res) => {
     }
 
     await supabase.from("action_otps").update({ verified_at: new Date().toISOString() }).eq("id", action_id);
-
     return res.json({ success: true, message: "Action completed successfully", receipt });
   } catch (error) {
-    console.error("OTP VERIFY EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to verify OTP." });
   }
 });
@@ -1251,6 +1420,10 @@ app.get("/api/cards", authenticate, async (req, res) => {
 app.post("/api/cards/issue", authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
+    if (await isUserSuspended(userId)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
+
     const { card_type, card_name, fee, initial_deposit } = req.body || {};
     const depositAmount = Number(initial_deposit);
     const cardFee = Number(fee || 0);
@@ -1323,13 +1496,10 @@ app.get("/api/rewards", authenticate, async (req, res) => {
     const { data: row } = await supabase.from("rewards").select("*").eq("user_id", req.user.id).maybeSingle();
     const { data: txs } = await supabase.from("transactions").select("*").eq("user_id", req.user.id).order("created_at", { ascending: false }).limit(8);
 
-    const rewards_cash = Number(row?.rewards_cash || 0);
-    const auto_redeem_threshold = Number(row?.auto_redeem_threshold || 25);
-
     return res.json({
       success: true,
-      rewards_cash,
-      auto_redeem_threshold,
+      rewards_cash: Number(row?.rewards_cash || 0),
+      auto_redeem_threshold: Number(row?.auto_redeem_threshold || 25),
       categories: [
         { id: "travel", name: "Travel", rate: 5, earned: Number(row?.travel_earned || 0), max: Number(row?.travel_max || 500) },
         { id: "dining", name: "Dining", rate: 3, earned: Number(row?.dining_earned || 0), max: Number(row?.dining_max || 300) },
@@ -1356,17 +1526,15 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
     if (balance < 1) return res.status(400).json({ success: false, message: "No rewards cash available to redeem" });
 
     const { data: savings } = await supabase.from("accounts").select("*").eq("user_id", req.user.id).in("account_type", ["savings", "saving"]).maybeSingle();
-    const target = savings;
 
-    if (target) {
-      const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", target.id).maybeSingle();
-      await supabase.from("account_balances").update({ available_balance: Number(bal?.available_balance || 0) + balance, updated_at: new Date().toISOString() }).eq("account_id", target.id);
+    if (savings) {
+      const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", savings.id).maybeSingle();
+      await supabase.from("account_balances").update({ available_balance: Number(bal?.available_balance || 0) + balance, updated_at: new Date().toISOString() }).eq("account_id", savings.id);
     }
 
     await supabase.from("rewards").upsert({ user_id: req.user.id, rewards_cash: 0 }, { onConflict: "user_id" });
-
     await supabase.from("transactions").insert({
-      user_id: req.user.id, account_id: target?.id || null, amount: balance, type: "Rewards Redemption",
+      user_id: req.user.id, account_id: savings?.id || null, amount: balance, type: "Rewards Redemption",
       direction: "in", description: "Redeemed rewards cash to Savings", status: "completed", reference: generateReference("RWD")
     });
 
@@ -1384,13 +1552,7 @@ app.get("/api/credit-score", authenticate, async (req, res) => {
   try {
     const { data: row } = await supabase.from("credit_scores").select("*").eq("user_id", req.user.id).maybeSingle();
     if (!row) return res.json({ success: true, score: null, status: null, updated_at: null, details: null });
-    return res.json({
-      success: true,
-      score: row.score,
-      status: row.status,
-      updated_at: row.updated_at,
-      details: row.details || ""
-    });
+    return res.json({ success: true, score: row.score, status: row.status, updated_at: row.updated_at, details: row.details || "" });
   } catch (error) {
     return res.json({ success: true, score: null, status: null, updated_at: null, details: null });
   }
@@ -1469,15 +1631,12 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 
 app.get("/api/loans/mine", authenticate, async (req, res) => {
   try {
-    const { data: loans, error } = await supabase.from("loans")
-      .select("*").eq("user_id", req.user.id).order("created_at", { ascending: false });
-
+    const { data: loans, error } = await supabase.from("loans").select("*").eq("user_id", req.user.id).order("created_at", { ascending: false });
     if (error) return res.status(500).json({ success: false, message: error.message });
 
     const list = loans || [];
     const pendingLoan = list.find(l => String(l.status || "").toLowerCase() === "pending") || null;
 
-    // Cooldown: 24h after last rejection
     const lastRejected = list.find(l => String(l.status || "").toLowerCase() === "rejected" && l.rejected_at);
     let cooldown = { active: false, until: null, reason: null };
     if (lastRejected) {
@@ -1488,17 +1647,10 @@ app.get("/api/loans/mine", authenticate, async (req, res) => {
     }
 
     const MAX_LOAN = 10000;
-    const used = list.filter(l => String(l.status || "").toLowerCase() === "approved")
-      .reduce((sum, l) => sum + Number(l.amount || 0), 0);
+    const used = list.filter(l => String(l.status || "").toLowerCase() === "approved").reduce((sum, l) => sum + Number(l.amount || 0), 0);
     const remaining = Math.max(0, MAX_LOAN - used);
 
-    return res.json({
-      success: true,
-      loans: list,
-      pending_loan: pendingLoan,
-      cooldown,
-      limit: { max: MAX_LOAN, used, remaining }
-    });
+    return res.json({ success: true, loans: list, pending_loan: pendingLoan, cooldown, limit: { max: MAX_LOAN, used, remaining } });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load loans" });
   }
@@ -1506,8 +1658,11 @@ app.get("/api/loans/mine", authenticate, async (req, res) => {
 
 app.post("/api/loans/apply", authenticate, async (req, res) => {
   try {
-    const { amount, term_months, purpose, account_id, monthly_income, employment_status, currency } = req.body || {};
+    if (await isUserSuspended(req.user.id)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
 
+    const { amount, term_months, purpose, account_id, monthly_income, employment_status, currency } = req.body || {};
     const loanAmount = Number(amount);
     const term = Number(term_months);
     if (!Number.isFinite(loanAmount) || loanAmount < 500) return res.status(400).json({ success: false, message: "Loan amount must be at least 500." });
@@ -1517,11 +1672,9 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
     if (!monthly_income || Number(monthly_income) <= 0) return res.status(400).json({ success: false, message: "Monthly income required." });
     if (!employment_status) return res.status(400).json({ success: false, message: "Employment status required." });
 
-    // Check existing pending
     const { data: existingPending } = await supabase.from("loans").select("id").eq("user_id", req.user.id).eq("status", "pending").maybeSingle();
     if (existingPending) return res.status(409).json({ success: false, message: "You already have a pending loan application." });
 
-    // Check cooldown
     const { data: recent } = await supabase.from("loans").select("*").eq("user_id", req.user.id).eq("status", "rejected").order("rejected_at", { ascending: false }).limit(1).maybeSingle();
     if (recent && recent.rejected_at) {
       const until = new Date(recent.rejected_at).getTime() + 24 * 60 * 60 * 1000;
@@ -1536,28 +1689,17 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
 
     const reference = generateReference("LOAN");
     const { data: loan, error } = await supabase.from("loans").insert({
-      user_id: req.user.id,
-      account_id,
-      amount: loanAmount,
-      currency: currency || "USD",
-      term_months: term,
-      purpose,
-      monthly_income: Number(monthly_income),
-      employment_status,
-      apr: APR,
-      monthly_payment,
-      total_repay,
-      total_interest,
-      status: "pending",
-      reference
+      user_id: req.user.id, account_id, amount: loanAmount, currency: currency || "USD",
+      term_months: term, purpose, monthly_income: Number(monthly_income), employment_status,
+      apr: APR, monthly_payment, total_repay, total_interest,
+      status: "pending", reference
     }).select().single();
 
     if (error || !loan) return res.status(500).json({ success: false, message: error?.message || "Unable to submit application." });
 
     try {
       await supabase.from("notifications").insert({
-        user_id: req.user.id,
-        title: "Loan Application Submitted",
+        user_id: req.user.id, title: "Loan Application Submitted",
         message: `Your loan application for ${formatMoneyServer(loanAmount)} has been received and is under review. Ref: ${reference}`,
         type: "loan"
       });
@@ -1565,7 +1707,6 @@ app.post("/api/loans/apply", authenticate, async (req, res) => {
 
     return res.status(201).json({ success: true, message: "Loan application submitted. We'll review and notify you shortly.", loan });
   } catch (error) {
-    console.error("LOAN APPLY EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to submit loan application." });
   }
 });
@@ -1593,11 +1734,7 @@ app.get("/api/statements", authenticate, async (req, res) => {
     const statements = [];
     for (let i = 0; i < 6; i++) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      statements.push({
-        label: d.toLocaleDateString("en-US", { month: "long", year: "numeric" }),
-        period: d.toISOString(),
-        url: null
-      });
+      statements.push({ label: d.toLocaleDateString("en-US", { month: "long", year: "numeric" }), period: d.toISOString(), url: null });
     }
     return res.json({ success: true, statements });
   } catch (error) {
@@ -1752,17 +1889,9 @@ app.get(["/admin/users", "/api/admin/users"], authenticateAdmin, async (req, res
       const balance = Number(accountBalance?.available_balance ?? accountBalance?.balance ?? 0);
 
       return {
-        id: profile.id,
-        full_name: fullName,
-        first_name: profile.first_name || "",
-        surname: profile.surname || "",
-        email: authUser?.email || profile.email || "No email",
-        phone: profile.phone || "",
-        avatar_url: avatarMap.get(profile.id) || null,
-        balance,
-        account,
-        account_balance: accountBalance,
-        accounts: userAccounts
+        id: profile.id, full_name: fullName, first_name: profile.first_name || "", surname: profile.surname || "",
+        email: authUser?.email || profile.email || "No email", phone: profile.phone || "",
+        avatar_url: avatarMap.get(profile.id) || null, balance, account, account_balance: accountBalance, accounts: userAccounts
       };
     });
 
@@ -1816,15 +1945,8 @@ app.get("/api/admin/users/:id", authenticateAdmin, async (req, res) => {
 
     return res.json({
       success: true,
-      profile: {
-        ...profile,
-        avatar_url: await getProfileAvatarUrl(profile.avatar_path),
-        full_name: fullName || "Unnamed User",
-        email: authUser?.email || profile.email || "No email"
-      },
-      address,
-      accounts: accountsWithBalances,
-      cards,
+      profile: { ...profile, avatar_url: await getProfileAvatarUrl(profile.avatar_path), full_name: fullName || "Unnamed User", email: authUser?.email || profile.email || "No email" },
+      address, accounts: accountsWithBalances, cards,
       balances: { checking: checkingBalance, savings: savingsBalance, card: cardBalance }
     });
   } catch (error) {
@@ -2033,7 +2155,7 @@ app.post("/api/admin/users/:id/deposits", authenticateAdmin, handleAdminDeposit)
 app.post("/api/admin/users/:id/transactions", authenticateAdmin, handleAdminDeposit);
 
 /* =====================================================
-   ADMIN — SUSPEND / ACTIVATE USER ACCOUNT
+   ADMIN — SUSPEND / ACTIVATE
 ===================================================== */
 
 app.patch("/api/admin/users/:userId/account-status", authenticateAdmin, async (req, res) => {
@@ -2099,7 +2221,6 @@ app.post(["/admin/support/messages", "/api/admin/support/messages"], authenticat
     }).select("*").single();
 
     if (error) return res.status(500).json({ success: false, message: "Unable to send support reply", error: error.message });
-
     try { await supabase.from("notifications").insert({ user_id, title: "New Support Message", message: `You have received a new message from ${MAIL_BRAND} Support.`, type: "system" }); } catch (e) {}
 
     return res.json({ success: true, message: data });
@@ -2131,8 +2252,7 @@ app.get("/api/admin/stats", authenticateAdmin, async (req, res) => {
     return res.json({
       success: true,
       stats: {
-        users: users || 0,
-        accounts: accounts || 0,
+        users: users || 0, accounts: accounts || 0,
         pending_withdrawals: pendingWithdrawals || 0,
         pending_transfers: pendingTransfers || 0
       }
@@ -2202,14 +2322,11 @@ app.post("/api/admin/loans/:id/approve", authenticateAdmin, async (req, res) => 
     if (!loan) return res.status(404).json({ success: false, message: "Loan not found" });
     if (String(loan.status || "").toLowerCase() !== "pending") return res.status(400).json({ success: false, message: "Only pending loans can be approved" });
 
-    // Find customer's checking account (or chosen account)
-    const { data: targetAcc } = await supabase.from("accounts").select("*").eq("id", loan.account_id).maybeSingle()
-      || await supabase.from("accounts").select("*").eq("user_id", loan.user_id).eq("account_type", "checking").maybeSingle();
+    const { data: targetAcc } = await supabase.from("accounts").select("*").eq("id", loan.account_id).maybeSingle();
+    const fallbackAcc = targetAcc || (await supabase.from("accounts").select("*").eq("user_id", loan.user_id).eq("account_type", "checking").maybeSingle())?.data;
+    if (!fallbackAcc) return res.status(404).json({ success: false, message: "Disbursement account not found" });
 
-    if (!targetAcc) return res.status(404).json({ success: false, message: "Disbursement account not found" });
-
-    // Credit balance
-    const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", targetAcc.id).maybeSingle();
+    const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", fallbackAcc.id).maybeSingle();
     const nowIso = new Date().toISOString();
 
     if (bal) {
@@ -2217,20 +2334,18 @@ app.post("/api/admin/loans/:id/approve", authenticateAdmin, async (req, res) => 
         available_balance: Number(bal.available_balance || 0) + Number(loan.amount),
         ledger_balance: Number(bal.ledger_balance ?? bal.available_balance ?? 0) + Number(loan.amount),
         updated_at: nowIso
-      }).eq("account_id", targetAcc.id);
+      }).eq("account_id", fallbackAcc.id);
     } else {
-      await supabase.from("account_balances").insert({ account_id: targetAcc.id, available_balance: Number(loan.amount), ledger_balance: Number(loan.amount) });
+      await supabase.from("account_balances").insert({ account_id: fallbackAcc.id, available_balance: Number(loan.amount), ledger_balance: Number(loan.amount) });
     }
 
-    // Log transaction
     await supabase.from("transactions").insert({
-      user_id: loan.user_id, account_id: targetAcc.id, account_number: targetAcc.account_number,
+      user_id: loan.user_id, account_id: fallbackAcc.id, account_number: fallbackAcc.account_number,
       amount: loan.amount, type: "Loan Disbursement", direction: "in",
       description: `Loan disbursement — ${loan.reference || ""}`, status: "completed",
       reference: loan.reference || generateReference("LOAN")
     });
 
-    // Update loan
     await supabase.from("loans").update({ status: "approved", approved_at: nowIso }).eq("id", loanId);
 
     try {
@@ -2304,13 +2419,11 @@ app.post("/api/admin/pending-registrations/:id/approve", authenticateAdmin, asyn
       status: "verified", verified_at: new Date().toISOString(), reviewed_by: req.user.id
     }).eq("id", regId);
 
-    // Note: in your current flow, register creates the auth user immediately,
-    // so "pending" here is a manual review gate. You can optionally notify the user.
     if (reg.user_id) {
       try {
         await supabase.from("notifications").insert({
           user_id: reg.user_id, title: "Account Approved",
-          message: `Your registration has been approved. You can now log in to your account.`,
+          message: "Your registration has been approved. You can now log in to your account.",
           type: "account"
         });
       } catch (e) {}
@@ -2370,9 +2483,7 @@ app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => 
 
     (rows || []).forEach(row => {
       const key = String(row.code_type || "").toLowerCase();
-      if (codes[key]) {
-        codes[key] = { code: row.code || "", requireVerification: !!row.require_verification };
-      }
+      if (codes[key]) codes[key] = { code: row.code || "", requireVerification: !!row.require_verification };
     });
 
     return res.json({ success: true, codes });
@@ -2383,20 +2494,11 @@ app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => 
 
 app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
   try {
-    const {
-      imf_code, tax_code, cot_code,
-      imf_require_verification, tax_require_verification, cot_require_verification
-    } = req.body || {};
+    const { imf_code, tax_code, cot_code, imf_require_verification, tax_require_verification, cot_require_verification } = req.body || {};
 
-    if (!/^\d{6}$/.test(String(imf_code || ""))) {
-      return res.status(400).json({ success: false, message: "IMF code must be exactly 6 digits" });
-    }
-    if (tax_code && !/^\d{6}$/.test(String(tax_code))) {
-      return res.status(400).json({ success: false, message: "Tax code must be exactly 6 digits" });
-    }
-    if (cot_code && !/^\d{6}$/.test(String(cot_code))) {
-      return res.status(400).json({ success: false, message: "COT code must be exactly 6 digits" });
-    }
+    if (!/^\d{6}$/.test(String(imf_code || ""))) return res.status(400).json({ success: false, message: "IMF code must be exactly 6 digits" });
+    if (tax_code && !/^\d{6}$/.test(String(tax_code))) return res.status(400).json({ success: false, message: "Tax code must be exactly 6 digits" });
+    if (cot_code && !/^\d{6}$/.test(String(cot_code))) return res.status(400).json({ success: false, message: "COT code must be exactly 6 digits" });
 
     const updates = [
       { code_type: "imf", code: String(imf_code), require_verification: !!imf_require_verification },
