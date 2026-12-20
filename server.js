@@ -1100,9 +1100,7 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       recipient_account_number, amount, description
     } = req.body || {};
 
-    if (await isUserSuspended(req.user.id)) {
-      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
-    }
+    
 
     const hasSwift = !!String(recipient_swift_code || "").trim();
     const hasRouting = !!String(recipient_routing_number || "").trim();
