@@ -166,6 +166,26 @@ async function isUserSuspended(userId) {
   }
 }
 
+async function sendNotificationEmail({ to, subject, heading, body }) {
+  if (!SEND_TRANSFER_OTP_EMAIL) return;
+  if (!to) return;
+  try {
+    await resend.emails.send({
+      from: MAIL_FROM,
+      to,
+      subject,
+      html: `
+        <div style="font-family:Arial,Helvetica,sans-serif;line-height:1.6;color:#111;max-width:520px;margin:0 auto;padding:24px 20px;">
+          <h2 style="color:#0d2b45;">${MAIL_BRAND}</h2>
+          <h3>${heading}</h3>
+          <div>${body}</div>
+        </div>`
+    });
+  } catch (err) {
+    console.error("EMAIL ERROR:", err);
+  }
+}
+
 /* =====================================================
    EMAIL HELPER
 ===================================================== */
