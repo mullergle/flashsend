@@ -1744,6 +1744,89 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 });
 
 /* =====================================================
+   ADMIN — GLOBAL VERIFICATION CODES (IMF / TAX / COT)
+===================================================== */
+
+// GET current codes
+app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    const { data: rows, error } = await supabase
+      .from("verification_codes")
+      .select("*");
+
+    if (error) {
+      console.error("VERIFICATION CODES FETCH ERROR:", error);
+      return res.status(500).json({ success: false, message: "Unable to load verification codes", error: error.message });
+    }
+
+    const codes = { imf: { code: "", requireVerification: false }, tax: { code: "", requireVerification: false }, cot: { code: "", requireVerification: false } };
+
+    (rows || []).forEach(row => {
+      const key = String(row.code_type || row.type || "").toLowerCase();
+      if (codes[key]) {
+        codes[key] = {
+          code: row.code || "",
+          requireVerification: !!row.require_verification
+        };
+      }
+    });
+
+    return res.json({ success: true, codes });
+  } catch (error) {
+    console.error("VERIFICATION CODES GET EXCEPTION:", error);
+    return res.status(500).json({ success: false, message: "Unable to load verification codes" });
+  }
+});
+
+// POST / save codes
+app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    const {
+      imf_code,
+      tax_code,
+      cot_code,
+      imf_require_verification,
+      tax_require_verification,
+      cot_require_verification
+    } = req.body || {};
+
+    if (!/^\d{6}$/.test(String(imf_code || ""))) {
+      return res.status(400).json({ success: false, message: "IMF code must be exactly 6 digits" });
+    }
+
+    const updates = [
+      { code_type: "imf", code: String(imf_code), require_verification: !!imf_require_verification },
+      { code_type: "tax", code: String(tax_code || ""), require_verification: !!tax_require_verification },
+      { code_type: "cot", code: String(cot_code || ""), require_verification: !!cot_require_verification }
+    ];
+
+    for (const u of updates) {
+      const { data: existing } = await supabase
+        .from("verification_codes")
+        .select("id")
+        .eq("code_type", u.code_type)
+        .maybeSingle();
+
+      if (existing) {
+        await supabase
+          .from("verification_codes")
+          .update({ code: u.code, require_verification: u.require_verification, updated_at: new Date().toISOString() })
+          .eq("id", existing.id);
+      } else {
+        await supabase
+          .from("verification_codes")
+          .insert({ code_type: u.code_type, code: u.code, require_verification: u.require_verification });
+      }
+    }
+
+    return res.json({ success: true, message: "Global verification codes saved" });
+  } catch (error) {
+    console.error("VERIFICATION CODES SAVE ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to save verification codes", error: error.message });
+  }
+});
+
+/* =====================================================
    404 & ERROR HANDLER
 ===================================================== */
 
