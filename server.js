@@ -92,6 +92,30 @@ function generateReference(prefix = "CMO") {
   return `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 
+function getLockSecondsRemaining(lockedUntilIso) {
+  if (!lockedUntilIso) return 0;
+  const until = new Date(lockedUntilIso).getTime();
+  if (isNaN(until)) return 0;
+  const diff = until - Date.now();
+  return diff > 0 ? Math.ceil(diff / 1000) : 0;
+}
+
+function formatLockRemainingHuman(seconds) {
+  const s = Math.max(0, Number(seconds) || 0);
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.ceil((s % 3600) / 60);
+    return `${h} hour${h === 1 ? '' : 's'}${m ? ` and ${m} min` : ''}`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m} min${r ? ` ${r} sec` : ''}`;
+  }
+  return `${s} second${s === 1 ? '' : 's'}`;
+}
+
+
 function formatMoneyServer(amount) {
   const n = Number(amount);
   const safe = Number.isFinite(n) ? n : 0;
