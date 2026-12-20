@@ -1289,20 +1289,58 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     }
 
     // SUSPENDED CHECK — happens ONLY after OTP is verified
-    if (await isUserSuspended(req.user.id)) {
-      await supabase.from("transfer_verifications").update({ verified_at: new Date().toISOString() }).eq("id", verification.id);
-      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
-      return res.status(403).json({ success: false, message: "Transfer failed. Please contact support." });
+if (await isUserSuspended(req.user.id)) {
+  await supabase.from("transfer_verifications").update({ verified_at: new Date().toISOString() }).eq("id", verification.id);
+  await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+  return res.status(403).json({
+    success: false,
+    code: "TRANSFER_FAILED_SUSPENDED",
+    message: "Transaction was unsuccessful. Please contact support.",
+    transfer: {
+      id: transfer.id,
+      reference: transfer.reference,
+      amount: transfer.amount,
+      currency: transfer.currency || "USD",
+      status: "failed",
+      created_at: new Date().toISOString(),
+      description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
+      recipient_name: transfer.recipient_name,
+      recipient_bank_name: transfer.recipient_bank_name,
+      recipient_account_number: transfer.recipient_account_number,
+      recipient_swift_code: transfer.recipient_swift_code,
+      recipient_routing_number: transfer.recipient_routing_number,
+      from_account_id: transfer.sender_account_id
     }
+  });
+}
 
     const now = new Date().toISOString();
     const { data: senderAcc } = await supabase.from("accounts").select("id, status").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
 
     if (senderAcc && String(senderAcc.status || "").toLowerCase() === "suspended") {
-      await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
-      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
-      return res.status(403).json({ success: false, message: "Transfer failed. Please contact support." });
+  await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
+  await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+  return res.status(403).json({
+    success: false,
+    code: "TRANSFER_FAILED_SUSPENDED",
+    message: "Transaction was unsuccessful. Please contact support.",
+    transfer: {
+      id: transfer.id,
+      reference: transfer.reference,
+      amount: transfer.amount,
+      currency: transfer.currency || "USD",
+      status: "failed",
+      created_at: new Date().toISOString(),
+      description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
+      recipient_name: transfer.recipient_name,
+      recipient_bank_name: transfer.recipient_bank_name,
+      recipient_account_number: transfer.recipient_account_number,
+      recipient_swift_code: transfer.recipient_swift_code,
+      recipient_routing_number: transfer.recipient_routing_number,
+      from_account_id: transfer.sender_account_id
     }
+  });
+}
 
     const { data: senderBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", senderAcc.id).maybeSingle();
 
