@@ -1076,36 +1076,121 @@ app.post("/api/auth/register", async (req, res) => {
   }
 });
 
-/* =====================================================
-   LOGIN — WITH VERIFICATION GATE
-===================================================== */
 app.post("/api/auth/login", async (req, res) => {
   try {
     const { email, password } = req.body || {};
     const cleanEmail = String(email || "").trim().toLowerCase();
-    if (!cleanEmail || !password) return res.status(400).json({ success: false, message: "Email and password are required" });
+    if (!cleanEmail || !password) {
+      return res.status(400).json({ success: false, message: "Email and password are required" });
+    }
 
     const authClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
     });
 
-    const { data, error } = await authClient.auth.signInWithPassword({ email: cleanEmail, password: password });
+    const { data, error } = await authClient.auth.signInWithPassword({ email: cleanEmail, password });
     if (error || !data?.user || !data?.session) {
       console.error("LOGIN AUTH ERROR:", error?.message);
-      return res.status(401).json({ success: false, message: "Invalid email or password" });
+
+      let targetUser = null;
+      try {
+        for (let page = 1; page <= 20; page++) {
+          const { data: pageData, error: listErr } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+          if (listErr) break;
+          const users = pageData?.users || [];
+          const found = users.find(u => String(u.email || "").toLowerCase() === cleanEmail);
+          if (found) { targetUser = found; break; }
+          if (users.length < 1000) break;
+        }
+      } catch (e) { console.error("LOGIN USER LOOKUP ERROR:", e); }
+
+      if (!targetUser) {
+        return res.status(401).json({ success: false, message: "Invalid email or password" });
+      }
+
+      const { data: prof } = await supabase
+        .from("profiles")
+        .select("id, failed_login_attempts, login_locked_until, is_admin")
+        .eq("id", targetUser.id)
+        .maybeSingle();
+
+      const now = Date.now();
+      const lockSeconds = getLockSecondsRemaining(prof?.login_locked_until);
+
+      if (lockSeconds > 0) {
+        return res.status(429).json({
+          success: false,
+          code: "ACCOUNT_LOCKED",
+          message: `Your account is temporarily locked due to too many failed login attempts. Try again in ${formatLockRemainingHuman(lockSeconds)} or contact support.`,
+          retry_after_seconds: lockSeconds
+        });
+      }
+
+      const currentAttempts = Number(prof?.failed_login_attempts || 0) + 1;
+
+      if (currentAttempts >= MAX_FAILED_LOGINS) {
+        const lockedUntil = new Date(now + LOGIN_LOCK_MINUTES * 60 * 1000).toISOString();
+        await supabase
+          .from("profiles")
+          .update({ failed_login_attempts: currentAttempts, login_locked_until: lockedUntil })
+          .eq("id", targetUser.id);
+
+        return res.status(429).json({
+          success: false,
+          code: "ACCOUNT_LOCKED",
+          message: `Your account has been temporarily locked due to ${MAX_FAILED_LOGINS} failed login attempts. Try again in ${LOGIN_LOCK_MINUTES} minutes or contact support.`,
+          retry_after_seconds: LOGIN_LOCK_MINUTES * 60
+        });
+      }
+
+      await supabase
+        .from("profiles")
+        .update({ failed_login_attempts: currentAttempts })
+        .eq("id", targetUser.id);
+
+      return res.status(401).json({
+        success: false,
+        message: "Invalid email or password",
+        attempts_remaining: MAX_FAILED_LOGINS - currentAttempts
+      });
     }
 
-    const { data: profile, error: profileError } = await supabase.from("profiles").select(`
-      id, first_name, surname, phone, is_admin, avatar_path,
-      savings_pin_hash, ftd_pin_hash, currency,
-      registration_status, rejection_reason, citizenship
-    `).eq("id", data.user.id).maybeSingle();
+    const { data: profile, error: profileError } = await supabase
+      .from("profiles")
+      .select(`
+        id, first_name, surname, phone, is_admin, avatar_path,
+        savings_pin_hash, ftd_pin_hash, currency,
+        registration_status, rejection_reason, citizenship,
+        failed_login_attempts, login_locked_until
+      `)
+      .eq("id", data.user.id)
+      .maybeSingle();
 
-    if (profileError) { console.error("PROFILE FETCH ERROR:", profileError); return res.status(500).json({ success: false, message: "Unable to verify account" }); }
+    if (profileError) {
+      console.error("PROFILE FETCH ERROR:", profileError);
+      return res.status(500).json({ success: false, message: "Unable to verify account" });
+    }
     if (!profile) return res.status(403).json({ success: false, message: "User profile not found" });
 
     profile.avatar_url = await getProfileAvatarUrl(profile.avatar_path);
     const isAdmin = isAdminValue(profile.is_admin);
+
+    const lockSeconds = getLockSecondsRemaining(profile.login_locked_until);
+    if (lockSeconds > 0) {
+      return res.status(429).json({
+        success: false,
+        code: "ACCOUNT_LOCKED",
+        message: `Your account is temporarily locked. Try again in ${formatLockRemainingHuman(lockSeconds)} or contact support.`,
+        retry_after_seconds: lockSeconds
+      });
+    }
+
+    if (Number(profile.failed_login_attempts || 0) > 0 || profile.login_locked_until) {
+      await supabase
+        .from("profiles")
+        .update({ failed_login_attempts: 0, login_locked_until: null })
+        .eq("id", data.user.id);
+    }
 
     if (!isAdmin) {
       const regStatus = String(profile.registration_status || REGISTRATION_STATUS.VERIFIED).toLowerCase();
@@ -1130,14 +1215,17 @@ app.post("/api/auth/login", async (req, res) => {
     }
 
     return res.json({
-      success: true, message: "Login successful",
+      success: true,
+      message: "Login successful",
       session: data.session,
       access_token: data.session.access_token,
       refresh_token: data.session.refresh_token,
       token: data.session.access_token,
       expires_at: data.session.expires_at,
       expires_in: data.session.expires_in,
-      user: data.user, profile: profile, is_admin: isAdmin
+      user: data.user,
+      profile: profile,
+      is_admin: isAdmin
     });
   } catch (error) {
     console.error("LOGIN SERVER ERROR:", error?.message, error?.stack);
