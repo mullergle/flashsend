@@ -940,9 +940,7 @@ app.post("/api/savings/transfer", authenticate, async (req, res) => {
     const transferAmount = Number(amount);
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid amount" });
 
-    if (await isUserSuspended(userId)) {
-      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
-    }
+    
 
     const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", userId);
     const checkingAcc = accounts.find(a => String(a.account_type || "").toLowerCase() === "checking");
