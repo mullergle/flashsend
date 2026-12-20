@@ -2488,6 +2488,7 @@ app.post("/api/admin/pending-registrations/:id/reject", authenticateAdmin, async
     }).eq("id", regId);
 
     if (reg.user_id) {
+      // 1. In-app notification
       try {
         await supabase.from("notifications").insert({
           user_id: reg.user_id, title: "Registration Rejected",
@@ -2495,6 +2496,21 @@ app.post("/api/admin/pending-registrations/:id/reject", authenticateAdmin, async
           type: "account"
         });
       } catch (e) {}
+
+      // 2. NEW: Email notification
+      if (reg.email) {
+        await sendNotificationEmail({
+          to: reg.email,
+          subject: `${MAIL_BRAND} — Registration Not Approved`,
+          heading: "Your registration was not approved",
+          body: `
+            <p>Hi ${reg.first_name || "there"},</p>
+            <p>Unfortunately, your ${MAIL_BRAND} account registration could not be approved at this time.</p>
+            <p><strong>Reason:</strong> ${String(reason).trim()}</p>
+            <p>If you believe this was a mistake or need help, please contact ${MAIL_BRAND} Support.</p>
+          `
+        });
+      }
     }
 
     return res.json({ success: true, message: "Registration rejected" });
