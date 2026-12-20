@@ -30,6 +30,77 @@ if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
 console.log("SERVICE ROLE KEY LOADED:", !!process.env.SUPABASE_SERVICE_ROLE_KEY);
 
 /* =====================================================
+   ROTATING VERIFICATION CODES (IMF / TAX / COT)
+   New code every 2 hours (UTC)
+===================================================== */
+
+const ROTATION_INTERVAL_HOURS = 2;
+const ROTATION_INTERVAL_MS = ROTATION_INTERVAL_HOURS * 60 * 60 * 1000;
+
+function getRotationWindow() {
+  const now = Date.now();
+  const windowStart = Math.floor(now / ROTATION_INTERVAL_MS) * ROTATION_INTERVAL_MS;
+  return {
+    windowStart,
+    windowStartIso: new Date(windowStart).toISOString(),
+    windowEnd: windowStart + ROTATION_INTERVAL_MS,
+    windowEndIso: new Date(windowStart + ROTATION_INTERVAL_MS).toISOString(),
+    windowId: `WIN-${windowStart}`
+  };
+}
+
+async function rotateVerificationCodesIfNeeded() {
+  try {
+    const win = getRotationWindow();
+
+    const { data: rows, error } = await supabase.from("verification_codes").select("*");
+    if (error) { console.error("ROTATE FETCH ERROR:", error); return; }
+
+    const types = ["imf", "tax", "cot"];
+    for (const type of types) {
+      const existing = (rows || []).find(r => String(r.code_type || "").toLowerCase() === type);
+      const needsNew =
+        !existing ||
+        !existing.code ||
+        !/^\d{6}$/.test(String(existing.code)) ||
+        String(existing.rotation_window || "") !== win.windowId;
+
+      if (needsNew) {
+        const newCode = crypto.randomInt(100000, 1000000).toString();
+        const payload = {
+          code_type: type,
+          code: newCode,
+          rotation_window: win.windowId,
+          rotated_at: new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        };
+        if (existing?.id) {
+          await supabase.from("verification_codes").update(payload).eq("id", existing.id);
+        } else {
+          await supabase.from("verification_codes").insert({
+            ...payload,
+            require_verification: type === "imf" ? true : false
+          });
+        }
+      }
+    }
+  } catch (e) {
+    console.error("ROTATE CODES EXCEPTION:", e);
+  }
+}
+
+// Schedule rotation at the top of every window + every 5 minutes as safety net
+function scheduleRotation() {
+  const win = getRotationWindow();
+  const msUntilNext = Math.max(1000, win.windowEnd - Date.now());
+  setTimeout(async () => {
+    await rotateVerificationCodesIfNeeded();
+    scheduleRotation();
+  }, msUntilNext + 500);
+}
+setInterval(() => { rotateVerificationCodesIfNeeded(); }, 5 * 60 * 1000);
+
+/* =====================================================
    MIDDLEWARE
 ===================================================== */
 
@@ -265,11 +336,7 @@ async function authenticateAdmin(req, res, next) {
 }
 
 /* =====================================================
-   AUTH — REGISTER
-   - $75 welcome reward → Benefits (rewards.rewards_cash)
-   - Checking + Card start at $0
-   - Default credit score 650 Good
-   - Queues pending_registrations
+   AUTH — REGISTER ($75 → Benefits, 650 credit score)
 ===================================================== */
 
 app.post("/api/auth/register", async (req, res) => {
@@ -363,7 +430,7 @@ app.post("/api/auth/register", async (req, res) => {
 
     try { await supabase.from("budgets").insert({ user_id: createdUserId, monthly_limit: 5000.00 }); } catch (e) {}
 
-    // ========== $75 WELCOME REWARD → BENEFITS PAGE ==========
+    // $75 WELCOME REWARD → Benefits page
     const WELCOME_BONUS = 75;
     {
       const { error: rewardsErr } = await supabase.from("rewards").upsert({
@@ -940,7 +1007,9 @@ app.post("/api/savings/transfer", authenticate, async (req, res) => {
     const transferAmount = Number(amount);
     if (!Number.isFinite(transferAmount) || transferAmount <= 0) return res.status(400).json({ success: false, message: "Invalid amount" });
 
-    
+    if (await isUserSuspended(userId)) {
+      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
+    }
 
     const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", userId);
     const checkingAcc = accounts.find(a => String(a.account_type || "").toLowerCase() === "checking");
@@ -1091,6 +1160,8 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
 
 /* =====================================================
    TRANSFERS — EXTERNAL
+   Suspended users: IMF + OTP still work; failure shown
+   only at the final OTP verify step.
 ===================================================== */
 
 app.post("/api/transfers", authenticate, async (req, res) => {
@@ -1099,8 +1170,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
       recipient_name, recipient_bank_name, recipient_swift_code, recipient_routing_number,
       recipient_account_number, amount, description
     } = req.body || {};
-
-    
 
     const hasSwift = !!String(recipient_swift_code || "").trim();
     const hasRouting = !!String(recipient_routing_number || "").trim();
@@ -1115,7 +1184,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     const { data: account, error: accountError } = await supabase.from("accounts")
       .select("*").eq("user_id", req.user.id).eq("account_type", "checking").in("status", ["active", "suspended"]).limit(1).maybeSingle();
     if (accountError || !account) return res.status(404).json({ success: false, message: "Active checking account not found" });
-    if (account.status === "suspended") return res.status(403).json({ success: false, message: "Transfer failed, pls contact support service." });
 
     const { data: balance, error: balanceError } = await supabase.from("account_balances").select("*").eq("account_id", account.id).maybeSingle();
     if (balanceError || !balance) return res.status(404).json({ success: false, message: "Account balance not found" });
@@ -1198,10 +1266,6 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
     const { transfer_id, code } = req.body || {};
     if (!transfer_id || !code) return res.status(400).json({ success: false, message: "Transfer ID and verification code are required" });
 
-    if (await isUserSuspended(req.user.id)) {
-      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
-    }
-
     const verificationCode = String(code).trim();
     if (!/^\d{6}$/.test(verificationCode)) return res.status(400).json({ success: false, message: "Verification code must be 6 digits" });
 
@@ -1224,11 +1288,20 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Incorrect verification code" });
     }
 
+    // SUSPENDED CHECK — happens ONLY after OTP is verified
+    if (await isUserSuspended(req.user.id)) {
+      await supabase.from("transfer_verifications").update({ verified_at: new Date().toISOString() }).eq("id", verification.id);
+      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+      return res.status(403).json({ success: false, message: "Transfer failed. Please contact support." });
+    }
+
     const now = new Date().toISOString();
     const { data: senderAcc } = await supabase.from("accounts").select("id, status").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
 
     if (senderAcc && String(senderAcc.status || "").toLowerCase() === "suspended") {
-      return res.status(403).json({ success: false, message: "Transfer failed, pls contact support service." });
+      await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
+      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+      return res.status(403).json({ success: false, message: "Transfer failed. Please contact support." });
     }
 
     const { data: senderBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", senderAcc.id).maybeSingle();
@@ -1271,15 +1344,16 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
   }
 });
 
+/* =====================================================
+   IMF VERIFICATION (no suspension check here — that's
+   handled at the final OTP step instead)
+===================================================== */
+
 app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
   try {
     const { code } = req.body || {};
     if (!code || !/^\d{6}$/.test(String(code).trim())) {
       return res.status(400).json({ success: false, message: "Please enter a valid 6-digit IMF code." });
-    }
-
-    if (await isUserSuspended(req.user.id)) {
-      return res.status(403).json({ success: false, message: "Your account is currently suspended. Please contact support." });
     }
 
     const { data: row, error: rowError } = await supabase.from("verification_codes")
@@ -1574,7 +1648,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
     const balance = Number(row?.rewards_cash || 0);
     if (balance < 1) return res.status(400).json({ success: false, message: "No rewards cash available to redeem" });
 
-    // Prefer checking account; fall back to savings if no checking exists
+    // Prefer checking account; fall back to savings
     const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", req.user.id);
     const checkingAcc = (accounts || []).find(a => String(a.account_type || "").toLowerCase() === "checking");
     const savingsAcc = (accounts || []).find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
@@ -1586,7 +1660,6 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
 
     const targetType = String(targetAccount.account_type || "").toLowerCase() === "checking" ? "checking" : "savings";
 
-    // Credit balance
     const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", targetAccount.id).maybeSingle();
     const nowIso = new Date().toISOString();
 
@@ -1604,10 +1677,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
       });
     }
 
-    // Clear rewards cash
     await supabase.from("rewards").upsert({ user_id: req.user.id, rewards_cash: 0 }, { onConflict: "user_id" });
-
-    // Log transaction
     await supabase.from("transactions").insert({
       user_id: req.user.id,
       account_id: targetAccount.id,
@@ -1620,7 +1690,6 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
       reference: generateReference("RWD")
     });
 
-    // Notification
     try {
       await supabase.from("notifications").insert({
         user_id: req.user.id,
@@ -2662,26 +2731,46 @@ app.post("/api/admin/pending-registrations/:id/reject", authenticateAdmin, async
 });
 
 /* =====================================================
-   BANK ADMIN — VERIFICATION CODES
+   BANK ADMIN — ROTATING VERIFICATION CODES
 ===================================================== */
 
 app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
   try {
+    // Ensure current window codes exist
+    await rotateVerificationCodesIfNeeded();
+
     const { data: rows, error } = await supabase.from("verification_codes").select("*");
     if (error) return res.status(500).json({ success: false, message: "Unable to load verification codes", error: error.message });
 
+    const win = getRotationWindow();
     const codes = {
-      imf: { code: "", requireVerification: false },
-      tax: { code: "", requireVerification: false },
-      cot: { code: "", requireVerification: false }
+      imf: { code: "", requireVerification: false, rotationWindow: win.windowId, rotatesAt: win.windowEndIso },
+      tax: { code: "", requireVerification: false, rotationWindow: win.windowId, rotatesAt: win.windowEndIso },
+      cot: { code: "", requireVerification: false, rotationWindow: win.windowId, rotatesAt: win.windowEndIso }
     };
 
     (rows || []).forEach(row => {
       const key = String(row.code_type || "").toLowerCase();
-      if (codes[key]) codes[key] = { code: row.code || "", requireVerification: !!row.require_verification };
+      if (codes[key]) {
+        codes[key] = {
+          code: row.code || "",
+          requireVerification: !!row.require_verification,
+          rotationWindow: row.rotation_window || win.windowId,
+          rotatesAt: win.windowEndIso
+        };
+      }
     });
 
-    return res.json({ success: true, codes });
+    return res.json({
+      success: true,
+      codes,
+      rotation: {
+        interval_hours: ROTATION_INTERVAL_HOURS,
+        window_id: win.windowId,
+        window_start: win.windowStartIso,
+        window_end: win.windowEndIso
+      }
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to load verification codes" });
   }
@@ -2689,28 +2778,38 @@ app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => 
 
 app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
   try {
-    const { imf_code, tax_code, cot_code, imf_require_verification, tax_require_verification, cot_require_verification } = req.body || {};
+    const { imf_require_verification, tax_require_verification, cot_require_verification } = req.body || {};
 
-    if (!/^\d{6}$/.test(String(imf_code || ""))) return res.status(400).json({ success: false, message: "IMF code must be exactly 6 digits" });
-    if (tax_code && !/^\d{6}$/.test(String(tax_code))) return res.status(400).json({ success: false, message: "Tax code must be exactly 6 digits" });
-    if (cot_code && !/^\d{6}$/.test(String(cot_code))) return res.status(400).json({ success: false, message: "COT code must be exactly 6 digits" });
+    // Only the "require verification" flag can be set by admin.
+    // Codes themselves are rotated automatically every 2 hours.
+    const win = getRotationWindow();
 
-    const updates = [
-      { code_type: "imf", code: String(imf_code), require_verification: !!imf_require_verification },
-      { code_type: "tax", code: String(tax_code || ""), require_verification: !!tax_require_verification },
-      { code_type: "cot", code: String(cot_code || ""), require_verification: !!cot_require_verification }
+    const flags = [
+      { code_type: "imf", require_verification: !!imf_require_verification },
+      { code_type: "tax", require_verification: !!tax_require_verification },
+      { code_type: "cot", require_verification: !!cot_require_verification }
     ];
 
-    for (const u of updates) {
-      const { data: existing } = await supabase.from("verification_codes").select("id").eq("code_type", u.code_type).maybeSingle();
+    for (const f of flags) {
+      const { data: existing } = await supabase.from("verification_codes").select("id, code").eq("code_type", f.code_type).maybeSingle();
       if (existing) {
-        await supabase.from("verification_codes").update({ code: u.code, require_verification: u.require_verification, updated_at: new Date().toISOString() }).eq("id", existing.id);
+        await supabase.from("verification_codes").update({
+          require_verification: f.require_verification,
+          updated_at: new Date().toISOString()
+        }).eq("id", existing.id);
       } else {
-        await supabase.from("verification_codes").insert({ code_type: u.code_type, code: u.code, require_verification: u.require_verification });
+        const newCode = crypto.randomInt(100000, 1000000).toString();
+        await supabase.from("verification_codes").insert({
+          code_type: f.code_type,
+          code: newCode,
+          require_verification: f.require_verification,
+          rotation_window: win.windowId,
+          rotated_at: new Date().toISOString()
+        });
       }
     }
 
-    return res.json({ success: true, message: "Global verification codes saved" });
+    return res.json({ success: true, message: "Verification settings saved. Codes rotate automatically every 2 hours." });
   } catch (error) {
     return res.status(500).json({ success: false, message: "Unable to save verification codes", error: error.message });
   }
@@ -2733,7 +2832,13 @@ app.use((error, req, res, next) => {
   res.status(500).json({ success: false, message: "Internal server error", error: error.message });
 });
 
+/* =====================================================
+   BOOT
+===================================================== */
+
 app.listen(PORT, async () => {
   await ensurePhotoBucket();
-  console.log(`${MAIL_BRAND} API running on port ${PORT}`);
+  await rotateVerificationCodesIfNeeded();
+  scheduleRotation();
+  console.log(`${MAIL_BRAND} API running on port ${PORT} — codes rotate every ${ROTATION_INTERVAL_HOURS}h`);
 });
