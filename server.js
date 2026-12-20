@@ -3194,6 +3194,21 @@ app.post("/api/admin/loans/:id/reject", authenticateAdmin, async (req, res) => {
   } catch (error) { console.error("ADMIN LOAN REJECT ERROR:", error); return res.status(500).json({ success: false, message: "Unable to reject loan." }); }
 });
 
+app.post("/api/admin/users/:id/unlock-login", authenticateAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { error } = await supabase
+      .from("profiles")
+      .update({ failed_login_attempts: 0, login_locked_until: null })
+      .eq("id", id);
+    if (error) return res.status(500).json({ success: false, message: "Unable to unlock user" });
+    return res.json({ success: true, message: "User login unlocked" });
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "Unable to unlock user" });
+  }
+});
+
+
 /* =====================================================
    404 & ERROR HANDLER
 ===================================================== */
