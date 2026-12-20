@@ -2447,6 +2447,23 @@ app.post("/api/admin/pending-registrations/:id/approve", authenticateAdmin, asyn
           type: "account"
         });
       } catch (e) {}
+
+      if (reg.email) {
+        await sendNotificationEmail({
+          to: reg.email,
+          subject: `${MAIL_BRAND} — Your Account Has Been Approved`,
+          heading: "Your account has been approved",
+          body: `
+            <p>Hi ${reg.first_name || "there"},</p>
+            <p>Your ${MAIL_BRAND} account has been verified and approved. You can now log in and start using your account.</p>
+            <p style="margin-top:16px;">
+              <a href="https://myinvestments.cfd/login.html" style="display:inline-block;background:#c8102e;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:600;">
+                Sign in to your account
+              </a>
+            </p>
+          `
+        });
+      }
     }
 
     return res.json({ success: true, message: "Registration approved" });
