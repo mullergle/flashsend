@@ -1578,21 +1578,69 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
     const balance = Number(row?.rewards_cash || 0);
     if (balance < 1) return res.status(400).json({ success: false, message: "No rewards cash available to redeem" });
 
-    const { data: savings } = await supabase.from("accounts").select("*").eq("user_id", req.user.id).in("account_type", ["savings", "saving"]).maybeSingle();
+    // Prefer checking account; fall back to savings if no checking exists
+    const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", req.user.id);
+    const checkingAcc = (accounts || []).find(a => String(a.account_type || "").toLowerCase() === "checking");
+    const savingsAcc = (accounts || []).find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
+    const targetAccount = checkingAcc || savingsAcc;
 
-    if (savings) {
-      const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", savings.id).maybeSingle();
-      await supabase.from("account_balances").update({ available_balance: Number(bal?.available_balance || 0) + balance, updated_at: new Date().toISOString() }).eq("account_id", savings.id);
+    if (!targetAccount) {
+      return res.status(400).json({ success: false, message: "No eligible account found to receive rewards cash" });
     }
 
+    const targetType = String(targetAccount.account_type || "").toLowerCase() === "checking" ? "checking" : "savings";
+
+    // Credit balance
+    const { data: bal } = await supabase.from("account_balances").select("*").eq("account_id", targetAccount.id).maybeSingle();
+    const nowIso = new Date().toISOString();
+
+    if (bal) {
+      await supabase.from("account_balances").update({
+        available_balance: Number(bal.available_balance || 0) + balance,
+        ledger_balance: Number(bal.ledger_balance ?? bal.available_balance ?? 0) + balance,
+        updated_at: nowIso
+      }).eq("account_id", targetAccount.id);
+    } else {
+      await supabase.from("account_balances").insert({
+        account_id: targetAccount.id,
+        available_balance: balance,
+        ledger_balance: balance
+      });
+    }
+
+    // Clear rewards cash
     await supabase.from("rewards").upsert({ user_id: req.user.id, rewards_cash: 0 }, { onConflict: "user_id" });
+
+    // Log transaction
     await supabase.from("transactions").insert({
-      user_id: req.user.id, account_id: savings?.id || null, amount: balance, type: "Rewards Redemption",
-      direction: "in", description: "Redeemed rewards cash to Savings", status: "completed", reference: generateReference("RWD")
+      user_id: req.user.id,
+      account_id: targetAccount.id,
+      account_number: targetAccount.account_number,
+      amount: balance,
+      type: "Rewards Redemption",
+      direction: "in",
+      description: `Redeemed rewards cash to ${targetType === "checking" ? "Checking" : "Savings"} account`,
+      status: "completed",
+      reference: generateReference("RWD")
     });
 
-    return res.json({ success: true, message: `Redeemed ${formatMoneyServer(balance)} to savings` });
+    // Notification
+    try {
+      await supabase.from("notifications").insert({
+        user_id: req.user.id,
+        title: "Rewards Redeemed",
+        message: `${formatMoneyServer(balance)} rewards cash was credited to your ${targetType} account.`,
+        type: "transaction"
+      });
+    } catch (e) {}
+
+    return res.json({
+      success: true,
+      message: `Redeemed ${formatMoneyServer(balance)} to ${targetType}`,
+      credited_to: targetType
+    });
   } catch (error) {
+    console.error("REWARDS REDEEM EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to redeem rewards" });
   }
 });
