@@ -147,6 +147,7 @@ async function cleanupRegistration(userId, accountId = null) {
   try { await supabase.from("credit_scores").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("cards").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("budgets").delete().eq("user_id", userId); } catch (e) {}
+  try { await supabase.from("rewards").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("transactions").delete().eq("user_id", userId); } catch (e) {}
   try { await supabase.from("profiles").delete().eq("id", userId); } catch (e) {}
   try { await supabase.auth.admin.deleteUser(userId); } catch (e) {}
@@ -264,8 +265,11 @@ async function authenticateAdmin(req, res, next) {
 }
 
 /* =====================================================
-   AUTH — REGISTER (queues pending registration,
-   gives $75 welcome bonus + 650 credit score)
+   AUTH — REGISTER
+   - $75 welcome reward → Benefits (rewards.rewards_cash)
+   - Checking + Card start at $0
+   - Default credit score 650 Good
+   - Queues pending_registrations
 ===================================================== */
 
 app.post("/api/auth/register", async (req, res) => {
@@ -337,13 +341,10 @@ app.post("/api/auth/register", async (req, res) => {
     }
     createdAccountId = account.id;
 
-    // ========== $75 WELCOME BONUS ==========
-    const WELCOME_BONUS = 75;
-
     const { error: balanceError } = await supabase.from("account_balances").insert({
       account_id: account.id,
-      available_balance: WELCOME_BONUS,
-      ledger_balance: WELCOME_BONUS
+      available_balance: 0,
+      ledger_balance: 0
     });
     if (balanceError) {
       await cleanupRegistration(createdUserId, createdAccountId);
@@ -351,32 +352,36 @@ app.post("/api/auth/register", async (req, res) => {
     }
 
     try {
-      await supabase.from("transactions").insert({
-        user_id: createdUserId,
-        account_id: account.id,
-        account_number: account.account_number,
-        amount: WELCOME_BONUS,
-        type: "Welcome Bonus",
-        direction: "in",
-        description: "Welcome bonus credit",
-        status: "completed",
-        reference: generateReference("BONUS")
-      });
-    } catch (e) { console.error("WELCOME BONUS TX ERROR:", e); }
-
-    try {
       const cardDetails = generateCardDetails();
       await supabase.from("cards").insert({
         user_id: createdUserId, account_id: account.id,
         card_number: cardDetails.card_number, last_four: cardDetails.last_four,
         expiry_month: cardDetails.expiry_month, expiry_year: cardDetails.expiry_year,
-        cvv: cardDetails.cvv, card_type: "debit", brand: "Visa", status: "active", balance: WELCOME_BONUS
+        cvv: cardDetails.cvv, card_type: "debit", brand: "Visa", status: "active", balance: 0
       });
     } catch (e) { console.error("CARD CREATE ERROR:", e); }
 
     try { await supabase.from("budgets").insert({ user_id: createdUserId, monthly_limit: 5000.00 }); } catch (e) {}
 
-    // Default credit score for every new user
+    // ========== $75 WELCOME REWARD → BENEFITS PAGE ==========
+    const WELCOME_BONUS = 75;
+    {
+      const { error: rewardsErr } = await supabase.from("rewards").upsert({
+        user_id: createdUserId,
+        rewards_cash: WELCOME_BONUS,
+        auto_redeem_threshold: 25,
+        travel_earned: 0,
+        travel_max: 500,
+        dining_earned: 0,
+        dining_max: 300,
+        entertainment_earned: 0,
+        entertainment_max: 200,
+        updated_at: new Date().toISOString()
+      }, { onConflict: "user_id" });
+      if (rewardsErr) console.error("REWARDS INIT ERROR:", rewardsErr);
+    }
+
+    // Default credit score
     {
       const { error: csErr } = await supabase.from("credit_scores").insert({
         user_id: createdUserId,
@@ -445,7 +450,7 @@ app.post("/api/auth/register", async (req, res) => {
       await supabase.from("notifications").insert({
         user_id: createdUserId,
         title: `Welcome to ${MAIL_BRAND}`,
-        message: `Your ${MAIL_BRAND} account has been created with a ${formatMoneyServer(WELCOME_BONUS)} welcome bonus and is awaiting verification.`,
+        message: `Your ${MAIL_BRAND} account has been created with a ${formatMoneyServer(WELCOME_BONUS)} welcome reward in Benefits and is awaiting verification.`,
         type: "account"
       });
     } catch (e) {}
@@ -464,7 +469,7 @@ app.post("/api/auth/register", async (req, res) => {
 });
 
 /* =====================================================
-   AUTH — LOGIN (blocks pending/rejected registrations)
+   AUTH — LOGIN
 ===================================================== */
 
 app.post("/api/auth/login", async (req, res) => {
@@ -479,7 +484,6 @@ app.post("/api/auth/login", async (req, res) => {
     const { data, error } = await authClient.auth.signInWithPassword({ email: cleanEmail, password });
     if (error || !data?.user || !data?.session) return res.status(401).json({ success: false, message: "Invalid email or password" });
 
-    // Block login if registration is pending / rejected
     try {
       const { data: reg } = await supabase
         .from("pending_registrations")
@@ -505,7 +509,7 @@ app.post("/api/auth/login", async (req, res) => {
           });
         }
       }
-    } catch (e) { /* non-fatal */ }
+    } catch (e) {}
 
     const { data: profile, error: profileError } = await supabase.from("profiles")
       .select("id, first_name, surname, phone, is_admin, avatar_path, savings_pin_hash, currency")
@@ -2024,7 +2028,7 @@ app.get("/api/admin/users/:id", authenticateAdmin, async (req, res) => {
 });
 
 /* =====================================================
-   ADMIN — DELETE USER (removes from every table + auth)
+   ADMIN — DELETE USER
 ===================================================== */
 
 app.delete("/api/admin/users/:id", authenticateAdmin, async (req, res) => {
@@ -2040,9 +2044,7 @@ app.delete("/api/admin/users/:id", authenticateAdmin, async (req, res) => {
     const { data: accounts } = await supabase.from("accounts").select("id").eq("user_id", userId);
     const accountIds = (accounts || []).map(a => a.id);
 
-    if (accountIds.length) {
-      await supabase.from("account_balances").delete().in("account_id", accountIds);
-    }
+    if (accountIds.length) await supabase.from("account_balances").delete().in("account_id", accountIds);
     await supabase.from("transactions").delete().eq("user_id", userId);
     await supabase.from("accounts").delete().eq("user_id", userId);
     await supabase.from("cards").delete().eq("user_id", userId);
@@ -2068,7 +2070,6 @@ app.delete("/api/admin/users/:id", authenticateAdmin, async (req, res) => {
 
     return res.json({ success: true, message: "User deleted successfully" });
   } catch (error) {
-    console.error("ADMIN DELETE USER ERROR:", error);
     return res.status(500).json({ success: false, message: "Unable to delete user", error: error.message });
   }
 });
