@@ -10,7 +10,16 @@ const app = express();
 const resend = new Resend(process.env.RESEND_API_KEY);
 
 const CODE_EXPIRY = 10 * 60 * 1000;
+
+// Email sending — enabled now that blockvest.sbs is verified on Resend
 const SEND_TRANSFER_OTP_EMAIL = true;
+
+/* =====================================================
+   EMAIL CONFIG — blockvest.sbs (verified on Resend)
+===================================================== */
+
+const MAIL_FROM = "Icon best veiw <noreply@blockvest.sbs>";
+const MAIL_BRAND = "Icon best veiw";
 
 /* =====================================================
    CONFIG
@@ -21,47 +30,8 @@ const PORT = process.env.PORT || 5000;
 if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
   console.error("WARNING: SUPABASE_SERVICE_ROLE_KEY is missing");
 }
+
 console.log("SERVICE ROLE KEY LOADED:", !!process.env.SUPABASE_SERVICE_ROLE_KEY);
-
-/* =====================================================
-   ROTATING CODES (IMF / TAX / COT) — ALL 3 ROTATE 2H
-===================================================== */
-
-const CODE_ROTATION_MS = 2 * 60 * 60 * 1000; // 2 hours
-
-const codeStore = {
-  imf: null,
-  tax: null,
-  cot: null,
-  expiresAt: 0,
-  require: { imf: true, tax: false, cot: false },
-};
-
-function generate6Digit() {
-  return crypto.randomInt(100000, 1000000).toString();
-}
-
-function rotateAllCodes() {
-  codeStore.imf = generate6Digit();
-  codeStore.tax = generate6Digit();
-  codeStore.cot = generate6Digit();
-  codeStore.expiresAt = Date.now() + CODE_ROTATION_MS;
-  console.log("[CODES] Rotated IMF/TAX/COT. Next rotation:", new Date(codeStore.expiresAt).toISOString());
-}
-
-function ensureCodesFresh() {
-  if (!codeStore.imf || !codeStore.tax || !codeStore.cot || Date.now() >= codeStore.expiresAt) {
-    rotateAllCodes();
-  }
-}
-
-function getCurrentIMF() {
-  ensureCodesFresh();
-  return codeStore.imf;
-}
-
-rotateAllCodes();
-setInterval(rotateAllCodes, CODE_ROTATION_MS);
 
 /* =====================================================
    MIDDLEWARE
@@ -74,6 +44,7 @@ app.use(cors({
     allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
+// Raised from 2mb: a 1.5MB image becomes ~2MB once base64-encoded
 app.use(express.json({ limit: "6mb" }));
 
 /* =====================================================
@@ -81,7 +52,7 @@ app.use(express.json({ limit: "6mb" }));
 ===================================================== */
 
 app.get("/", (req, res) => {
-  res.json({ success: true, message: "West Money Bank API is running" });
+  res.json({ success: true, message: "Icon best veiw API is running" });
 });
 
 app.get("/api/health", (req, res) => {
@@ -183,6 +154,7 @@ async function generateAccountNumber() {
   for (let attempt = 0; attempt < 50; attempt++) {
     const number = "4" + crypto.randomInt(100000000, 1000000000);
     const { data, error } = await supabase.from("accounts").select("id").eq("account_number", number).limit(1);
+
     if (error) {
       console.error("ACCOUNT NUMBER CHECK ERROR:", error);
       throw new Error("Unable to generate account number");
@@ -201,6 +173,40 @@ async function cleanupRegistration(userId, accountId = null) {
   try { await supabase.from("notifications").delete().eq("user_id", userId); } catch (error) { console.error(error); }
   try { await supabase.from("profiles").delete().eq("id", userId); } catch (error) { console.error(error); }
   try { await supabase.auth.admin.deleteUser(userId); } catch (error) { console.error(error); }
+}
+
+/* =====================================================
+   EMAIL HELPER — sends OTP emails via blockvest.sbs
+===================================================== */
+
+async function sendOtpEmail({ to, subject, heading, intro, code, footer }) {
+  if (!SEND_TRANSFER_OTP_EMAIL) return;
+  if (!to) {
+    console.error("sendOtpEmail: recipient email missing");
+    return;
+  }
+  try {
+    const { error } = await resend.emails.send({
+      from: MAIL_FROM,
+      to,
+      subject,
+      html: `
+        <div style="font-family:Arial,Helvetica,sans-serif;line-height:1.6;color:#111;max-width:520px;margin:0 auto;padding:24px 20px;">
+          <h2 style="color:#0d2b45;margin:0 0 12px;">${MAIL_BRAND}</h2>
+          <p style="margin:0 0 12px;">${heading}</p>
+          ${intro ? `<p style="margin:0 0 16px;">${intro}</p>` : ""}
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;color:#c8102e;background:#fde8eb;padding:14px 0;text-align:center;border-radius:8px;">${code}</div>
+          <p style="margin:0 0 12px;">This code expires in 10 minutes.</p>
+          <p style="margin:0 0 12px;color:#444;">${footer || `If you did not request this code, please contact ${MAIL_BRAND} Support immediately.`}</p>
+        </div>
+      `
+    });
+    if (error) {
+      console.error("RESEND EMAIL ERROR:", error);
+    }
+  } catch (err) {
+    console.error("RESEND EMAIL EXCEPTION:", err);
+  }
 }
 
 /* =====================================================
@@ -252,66 +258,6 @@ async function authenticateAdmin(req, res, next) {
     return res.status(500).json({ success: false, message: "Admin authentication failed" });
   }
 }
-
-/* =====================================================
-   ADMIN — LIVE CODES (IMF / TAX / COT)
-===================================================== */
-
-app.get("/api/admin/codes", authenticateAdmin, async (req, res) => {
-  try {
-    ensureCodesFresh();
-    return res.json({
-      success: true,
-      codes: {
-        imf: codeStore.imf,
-        tax: codeStore.tax,
-        cot: codeStore.cot,
-        imf_rotates_at: new Date(codeStore.expiresAt).toISOString(),
-        imf_rotates_in_ms: Math.max(0, codeStore.expiresAt - Date.now()),
-        require: codeStore.require
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, message: "Unable to load codes" });
-  }
-});
-
-app.post("/api/admin/codes/regenerate", authenticateAdmin, async (req, res) => {
-  try {
-    const { imf, tax, cot, require_imf, require_tax, require_cot } = req.body || {};
-
-    if (/^\d{6}$/.test(String(imf || "").trim())) {
-      codeStore.imf = String(imf).trim();
-      codeStore.expiresAt = Date.now() + CODE_ROTATION_MS;
-    } else {
-      rotateAllCodes();
-    }
-
-    if (/^\d{6}$/.test(String(tax || "").trim())) codeStore.tax = String(tax).trim();
-    if (/^\d{6}$/.test(String(cot || "").trim())) codeStore.cot = String(cot).trim();
-
-    codeStore.require = {
-      imf: require_imf !== undefined ? !!require_imf : codeStore.require.imf,
-      tax: require_tax !== undefined ? !!require_tax : codeStore.require.tax,
-      cot: require_cot !== undefined ? !!require_cot : codeStore.require.cot,
-    };
-
-    return res.json({
-      success: true,
-      message: "Codes saved",
-      codes: {
-        imf: codeStore.imf,
-        tax: codeStore.tax,
-        cot: codeStore.cot,
-        imf_rotates_at: new Date(codeStore.expiresAt).toISOString(),
-        imf_rotates_in_ms: Math.max(0, codeStore.expiresAt - Date.now()),
-        require: codeStore.require
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, message: "Unable to save codes" });
-  }
-});
 
 /* =====================================================
    ADMIN — SUSPEND / ACTIVATE USER ACCOUNT
@@ -504,7 +450,7 @@ app.post(["/admin/support/messages", "/api/admin/support/messages"], authenticat
 
       if (error) return res.status(500).json({ success: false, message: "Unable to send support reply", error: error.message });
 
-      try { await supabase.from("notifications").insert({ user_id: user_id, title: "New Support Message", message: "You have received a new message from West Money Bank Support.", type: "system" }); } catch (error) { console.error(error); }
+      try { await supabase.from("notifications").insert({ user_id: user_id, title: "New Support Message", message: `You have received a new message from ${MAIL_BRAND} Support.`, type: "system" }); } catch (error) { console.error(error); }
 
       return res.json({ success: true, message: data });
     } catch (error) {
@@ -563,9 +509,8 @@ app.post("/api/auth/register", async (req, res) => {
       });
       
       if (profileError) {
-        console.error("PROFILE ERROR:", profileError);
         await cleanupRegistration(createdUserId);
-        return res.status(500).json({ success: false, message: "Unable to create customer profile: " + profileError.message, error: profileError.message });
+        return res.status(500).json({ success: false, message: "Unable to create customer profile", error: profileError.message });
       }
 
       const { error: addressError } = await supabase.from("customer_addresses").insert({ user_id: createdUserId, country: cleanCountry, state: cleanState, city: cleanCity, house_address: cleanAddress });
@@ -609,7 +554,7 @@ app.post("/api/auth/register", async (req, res) => {
       try { await supabase.from("budgets").insert({ user_id: createdUserId, monthly_limit: 5000.00 }); } catch (error) { console.error(error); }
       try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "terms", version: "1.0" }); } catch (error) { console.error(error); }
       try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "privacy", version: "1.0" }); } catch (error) { console.error(error); }
-      try { await supabase.from("notifications").insert({ user_id: createdUserId, title: "Welcome to West Money Bank", message: "Your West Money Bank account has been created successfully.", type: "account" }); } catch (error) { console.error(error); }
+      try { await supabase.from("notifications").insert({ user_id: createdUserId, title: `Welcome to ${MAIL_BRAND}`, message: `Your ${MAIL_BRAND} account has been created successfully.`, type: "account" }); } catch (error) { console.error(error); }
 
       return res.status(201).json({ success: true, message: "Registration successful", user_id: createdUserId, account_number: accountNumber, user: { id: createdUserId, email: cleanEmail } });
     } catch (error) {
@@ -736,6 +681,7 @@ app.post("/api/savings/set-pin", authenticate, async (req, res) => {
 
     const pinHash = crypto.createHash("sha256").update(String(pin)).digest("hex");
     const { error } = await supabase.from("profiles").update({ savings_pin_hash: pinHash }).eq("id", req.user.id);
+    
     if (error) throw error;
 
     return res.json({ success: true, message: "PIN set successfully" });
@@ -763,23 +709,14 @@ app.post("/api/savings/send-pin-otp", authenticate, async (req, res) => {
       return res.status(500).json({ success: false, message: "Database failed to save OTP." });
     }
 
-    if (SEND_TRANSFER_OTP_EMAIL) {
-      try {
-        await resend.emails.send({
-          from: "West Money Bank <noreply@westmoney.cfd>",
-          to: req.user.email,
-          subject: "West Money Bank — PIN Change Code",
-          html: `
-            <div style="font-family:Arial,sans-serif;line-height:1.6;">
-              <h2>West Money Bank</h2>
-              <p>You requested to change your Savings PIN. Use the code below to confirm:</p>
-              <div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${code}</div>
-              <p>This code expires in 10 minutes. If you did not request this, contact support immediately.</p>
-            </div>
-          `
-        });
-      } catch (err) { console.error("RESEND EMAIL ERROR:", err); }
-    }
+    await sendOtpEmail({
+      to: req.user.email,
+      subject: `${MAIL_BRAND} — PIN Change Code`,
+      heading: "PIN change verification",
+      intro: "You requested to change your Savings PIN. Use the code below to confirm:",
+      code,
+      footer: `If you did not request this PIN change, please contact ${MAIL_BRAND} Support immediately.`
+    });
 
     return res.json({ success: true, message: "OTP sent" });
   } catch (error) {
@@ -1079,16 +1016,14 @@ app.post("/api/transfers", authenticate, async (req, res) => {
         return res.status(500).json({ success: false, message: "Unable to create transfer verification" });
       }
 
-      if (SEND_TRANSFER_OTP_EMAIL) {
-        try {
-          await resend.emails.send({
-            from: "West Money Bank <noreply@westmoney.cfd>",
-            to: req.user.email,
-            subject: "West Money Bank Transfer Verification",
-            html: `<div style="font-family:Arial,sans-serif;line-height:1.6;"><h2>West Money Bank</h2><p>Your transfer verification code is:</p><div style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:20px 0;">${verificationCode}</div><p>This code expires in 10 minutes.</p><p>If you did not request this transfer, please contact West Money Bank Support immediately.</p></div>`
-          });
-        } catch (emailError) { console.error("TRANSFER OTP EMAIL ERROR:", emailError); }
-      }
+      await sendOtpEmail({
+        to: req.user.email,
+        subject: `${MAIL_BRAND} — Transfer Verification`,
+        heading: "Transfer verification",
+        intro: `Your transfer verification code is below. Amount: ${formatMoneyServer(transferAmount)} to ${transfer.recipient_name || transfer.recipient_bank_name}.`,
+        code: verificationCode,
+        footer: `If you did not request this transfer, please contact ${MAIL_BRAND} Support immediately.`
+      });
 
       return res.status(201).json({
         success: true,
@@ -1113,50 +1048,6 @@ app.post("/api/transfers", authenticate, async (req, res) => {
     }
 });
 
-/* ---------- IMF CODE VERIFICATION ---------- */
-
-app.post("/api/transfers/imf", authenticate, async (req, res) => {
-    try {
-      const { transfer_id, imf } = req.body || {};
-      if (!transfer_id || !imf) return res.status(400).json({ success: false, message: "Transfer ID and IMF code are required" });
-
-      const submitted = String(imf).trim();
-
-      const { data: transfer, error: transferError } = await supabase
-        .from("transfers")
-        .select("*")
-        .eq("id", transfer_id)
-        .eq("sender_user_id", req.user.id)
-        .maybeSingle();
-
-      if (transferError || !transfer) return res.status(404).json({ success: false, message: "Transfer not found" });
-      if (transfer.status !== "pending") return res.status(400).json({ success: false, message: "This transfer is no longer awaiting verification" });
-
-      const currentIMF = getCurrentIMF();
-
-      const a = Buffer.from(submitted, "utf8");
-      const b = Buffer.from(String(currentIMF), "utf8");
-      const match = a.length === b.length && crypto.timingSafeEqual(a, b);
-
-      if (!match) {
-        return res.status(400).json({ success: false, message: "Invalid IMF code. Please check with support and try again." });
-      }
-
-      const now = new Date().toISOString();
-      const { error: updateError } = await supabase
-        .from("transfers")
-        .update({ imf_verified_at: now, imf_entered: submitted })
-        .eq("id", transfer_id);
-
-      if (updateError) return res.status(500).json({ success: false, message: "Unable to save IMF verification" });
-
-      return res.json({ success: true, message: "IMF code verified" });
-    } catch (error) {
-      console.error("IMF VERIFY ERROR:", error);
-      return res.status(500).json({ success: false, message: "Unable to verify IMF code" });
-    }
-});
-
 app.post("/api/transfers/verify", authenticate, async (req, res) => {
     try {
       const { transfer_id, code } = req.body || {};
@@ -1168,10 +1059,6 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       const { data: transfer, error: transferError } = await supabase.from("transfers").select("*").eq("id", transfer_id).eq("sender_user_id", req.user.id).maybeSingle();
       if (transferError || !transfer) return res.status(404).json({ success: false, message: "Transfer not found" });
       if (transfer.status !== "pending") return res.status(400).json({ success: false, message: "This transfer is no longer awaiting verification" });
-
-      if (!transfer.imf_verified_at) {
-        return res.status(400).json({ success: false, message: "Please enter the IMF code first" });
-      }
 
       const { data: verification, error: verificationError } = await supabase.from("transfer_verifications").select("*").eq("transfer_id", transfer_id).eq("user_id", req.user.id).order("created_at", { ascending: false }).limit(1).maybeSingle();
       if (verificationError || !verification) return res.status(404).json({ success: false, message: "Transfer verification not found" });
@@ -1238,12 +1125,13 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CARDS - ISSUE NEW CARD
+   CARDS - ISSUE NEW CARD (Custom Request)
 ===================================================== */
 app.post("/api/cards/issue", authenticate, async (req, res) => {
     try {
         const userId = req.user.id;
         const { card_type, card_name, fee, initial_deposit } = req.body || {};
+        
         const depositAmount = Number(initial_deposit);
         const cardFee = Number(fee);
 
@@ -1251,11 +1139,26 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid initial deposit amount" });
         }
 
-        const { data: account, error: accountError } = await supabase.from("accounts").select("*").eq("user_id", userId).eq("account_type", "checking").maybeSingle();
-        if (accountError || !account) return res.status(404).json({ success: false, message: "Checking account not found" });
+        const { data: account, error: accountError } = await supabase
+            .from("accounts")
+            .select("*")
+            .eq("user_id", userId)
+            .eq("account_type", "checking")
+            .maybeSingle();
 
-        const { data: balance, error: balanceError } = await supabase.from("account_balances").select("*").eq("account_id", account.id).maybeSingle();
-        if (balanceError || !balance) return res.status(404).json({ success: false, message: "Account balance not found" });
+        if (accountError || !account) {
+            return res.status(404).json({ success: false, message: "Checking account not found" });
+        }
+
+        const { data: balance, error: balanceError } = await supabase
+            .from("account_balances")
+            .select("*")
+            .eq("account_id", account.id)
+            .maybeSingle();
+
+        if (balanceError || !balance) {
+            return res.status(404).json({ success: false, message: "Account balance not found" });
+        }
 
         const currentBalance = Number(balance.available_balance);
         const totalDeduction = depositAmount + cardFee;
@@ -1280,9 +1183,15 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
             balance: depositAmount
         }).select().single();
 
-        if (cardError) return res.status(500).json({ success: false, message: "Failed to create card record" });
+        if (cardError) {
+            console.error("CARD ISSUE ERROR:", cardError);
+            return res.status(500).json({ success: false, message: "Failed to create card record" });
+        }
 
-        await supabase.from("account_balances").update({ available_balance: currentBalance - totalDeduction, updated_at: new Date().toISOString() }).eq("account_id", account.id);
+        await supabase.from("account_balances").update({ 
+            available_balance: currentBalance - totalDeduction,
+            updated_at: new Date().toISOString()
+        }).eq("account_id", account.id);
 
         await supabase.from("transactions").insert({
             user_id: userId,
@@ -1303,10 +1212,18 @@ app.post("/api/cards/issue", authenticate, async (req, res) => {
                 message: `Your ${card_name || "new card"} has been successfully issued and will arrive in 15 business days. $${depositAmount.toFixed(2)} has been loaded onto it.`,
                 type: "transaction"
             });
-        } catch (notifError) { console.error("Notification error:", notifError); }
+        } catch (notifError) {
+            console.error("Notification error:", notifError);
+        }
 
-        return res.status(201).json({ success: true, message: "Card issued successfully", card: newCard });
+        return res.status(201).json({
+            success: true,
+            message: "Card issued successfully",
+            card: newCard
+        });
+
     } catch (error) {
+        console.error("CARD ISSUE EXCEPTION:", error);
         return res.status(500).json({ success: false, message: "Unable to issue card. Internal server error." });
     }
 });
@@ -1520,7 +1437,7 @@ app.put("/api/admin/users/:id/balances", authenticateAdmin, async (req, res) => 
 });
 
 /* =====================================================
-   ADMIN — UPDATE USER PROFILE PHOTO
+   ADMIN — UPDATE USER PROFILE PHOTO (ADMIN ONLY)
 ===================================================== */
 
 app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
@@ -1528,29 +1445,61 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
     const userId = req.params.id;
     const { image } = req.body || {};
 
-    if (!image || typeof image !== "string") return res.status(400).json({ success: false, message: "Profile photo is required" });
+    if (!image || typeof image !== "string") {
+      return res.status(400).json({ success: false, message: "Profile photo is required" });
+    }
 
     const match = image.match(/^data:(image\/jpeg|image\/jpg|image\/png|image\/webp);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match) return res.status(400).json({ success: false, message: "Invalid profile photo format" });
+    if (!match) {
+      return res.status(400).json({ success: false, message: "Invalid profile photo format" });
+    }
 
     const extMap = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp" };
     const ext = extMap[match[1]];
     const contentType = match[1] === "image/jpg" ? "image/jpeg" : match[1];
 
     const imageBuffer = Buffer.from(match[2], "base64");
-    if (!imageBuffer.length) return res.status(400).json({ success: false, message: "Profile photo is empty" });
-    if (imageBuffer.length > PROFILE_PHOTO_MAX_BYTES) return res.status(400).json({ success: false, message: "Profile photo must be smaller than 1.5MB" });
+    if (!imageBuffer.length) {
+      return res.status(400).json({ success: false, message: "Profile photo is empty" });
+    }
+    if (imageBuffer.length > PROFILE_PHOTO_MAX_BYTES) {
+      return res.status(400).json({ success: false, message: "Profile photo must be smaller than 1.5MB" });
+    }
 
-    const { data: target, error: targetError } = await supabase.from("profiles").select("id, is_admin, avatar_path").eq("id", userId).maybeSingle();
-    if (targetError || !target) return res.status(404).json({ success: false, message: "User not found" });
-    if (isAdminValue(target.is_admin)) return res.status(403).json({ success: false, message: "Photos can only be set for customers here" });
+    const { data: target, error: targetError } = await supabase
+      .from("profiles")
+      .select("id, is_admin, avatar_path")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (targetError || !target) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    if (isAdminValue(target.is_admin)) {
+      return res.status(403).json({ success: false, message: "Photos can only be set for customers here" });
+    }
 
     const avatarPath = `${userId}/avatar-${Date.now()}.${ext}`;
-    const { error: uploadError } = await supabase.storage.from(PROFILE_PHOTO_BUCKET).upload(avatarPath, imageBuffer, { contentType, cacheControl: "31536000", upsert: false });
-    if (uploadError) return res.status(500).json({ success: false, message: "Unable to upload photo: " + uploadError.message });
+    const { error: uploadError } = await supabase.storage
+      .from(PROFILE_PHOTO_BUCKET)
+      .upload(avatarPath, imageBuffer, {
+        contentType,
+        cacheControl: "31536000",
+        upsert: false
+      });
 
-    const { error: profileUpdateError } = await supabase.from("profiles").update({ avatar_path: avatarPath }).eq("id", userId);
+    if (uploadError) {
+      console.error("ADMIN PHOTO UPLOAD ERROR:", uploadError);
+      return res.status(500).json({ success: false, message: "Unable to upload photo: " + uploadError.message });
+    }
+
+    const { error: profileUpdateError } = await supabase
+      .from("profiles")
+      .update({ avatar_path: avatarPath })
+      .eq("id", userId);
+
     if (profileUpdateError) {
+      console.error("ADMIN PHOTO PROFILE UPDATE ERROR:", profileUpdateError);
       await supabase.storage.from(PROFILE_PHOTO_BUCKET).remove([avatarPath]);
       return res.status(500).json({ success: false, message: "Could not save photo: " + profileUpdateError.message });
     }
@@ -1559,14 +1508,19 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
       try { await supabase.storage.from(PROFILE_PHOTO_BUCKET).remove([target.avatar_path]); } catch (e) { console.error(e); }
     }
 
-    return res.json({ success: true, message: "Profile photo updated successfully", avatar_url: await getProfileAvatarUrl(avatarPath) });
+    return res.json({
+      success: true,
+      message: "Profile photo updated successfully",
+      avatar_url: await getProfileAvatarUrl(avatarPath)
+    });
   } catch (error) {
+    console.error("ADMIN PHOTO EXCEPTION:", error);
     return res.status(500).json({ success: false, message: "Unable to update profile photo" });
   }
 });
 
 /* =====================================================
-   ADMIN — DEPOSIT FUNDS
+   ADMIN — DEPOSIT FUNDS (UPDATED: now updates balance)
 ===================================================== */
 
 async function handleAdminDeposit(req, res) {
@@ -1596,11 +1550,82 @@ async function handleAdminDeposit(req, res) {
     const accountList = accounts || [];
     let targetAccount = null;
 
-    if (type === "checking") targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
-    else if (type === "savings") targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
+    if (type === "checking") {
+      targetAccount = accountList.find(a => String(a.account_type || "").toLowerCase() === "checking");
+    } else if (type === "savings") {
+      targetAccount = accountList.find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
+    }
 
     if (!targetAccount) return res.status(404).json({ success: false, message: `${type} account not found for this user` });
 
+    // ========== UPDATE THE ACCOUNT BALANCE ==========
+    const nowIso = new Date().toISOString();
+
+    if (type === "card") {
+      // Card deposits go to the card's balance
+      const { data: cardRow, error: cardErr } = await supabase
+        .from("cards")
+        .select("id, balance")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (cardErr) {
+        console.error("ADMIN DEPOSIT CARD FETCH ERROR:", cardErr);
+        return res.status(500).json({ success: false, message: "Unable to load card balance" });
+      }
+      if (!cardRow) return res.status(404).json({ success: false, message: "Card not found for this user" });
+
+      const newCardBalance = Number(cardRow.balance || 0) + depositAmount;
+      const { error: cardUpdErr } = await supabase
+        .from("cards")
+        .update({ balance: newCardBalance, updated_at: nowIso })
+        .eq("id", cardRow.id);
+
+      if (cardUpdErr) {
+        console.error("ADMIN DEPOSIT CARD UPDATE ERROR:", cardUpdErr);
+        return res.status(500).json({ success: false, message: "Unable to update card balance" });
+      }
+    } else {
+      // Checking / Savings deposits go to account_balances
+      const { data: balRow, error: balErr } = await supabase
+        .from("account_balances")
+        .select("id, available_balance, ledger_balance")
+        .eq("account_id", targetAccount.id)
+        .maybeSingle();
+
+      if (balErr) {
+        console.error("ADMIN DEPOSIT BALANCE FETCH ERROR:", balErr);
+        return res.status(500).json({ success: false, message: "Unable to load account balance" });
+      }
+
+      if (balRow) {
+        const newAvailable = Number(balRow.available_balance || 0) + depositAmount;
+        const newLedger = Number(balRow.ledger_balance ?? balRow.available_balance ?? 0) + depositAmount;
+
+        const { error: updErr } = await supabase
+          .from("account_balances")
+          .update({ available_balance: newAvailable, ledger_balance: newLedger, updated_at: nowIso })
+          .eq("account_id", targetAccount.id);
+
+        if (updErr) {
+          console.error("ADMIN DEPOSIT BALANCE UPDATE ERROR:", updErr);
+          return res.status(500).json({ success: false, message: "Unable to update account balance" });
+        }
+      } else {
+        const { error: insErr } = await supabase
+          .from("account_balances")
+          .insert({ account_id: targetAccount.id, available_balance: depositAmount, ledger_balance: depositAmount });
+
+        if (insErr) {
+          console.error("ADMIN DEPOSIT BALANCE INSERT ERROR:", insErr);
+          return res.status(500).json({ success: false, message: "Unable to create account balance" });
+        }
+      }
+    }
+
+    // ========== SAVE TRANSACTION RECEIPT ==========
     const reference = String(clientReference || "").trim() || generateReference("DEP");
 
     const transactionRow = {
@@ -1623,11 +1648,14 @@ async function handleAdminDeposit(req, res) {
     const { data: savedTransaction, error: txError } = await supabase.from("transactions").insert(transactionRow).select().single();
 
     if (txError) {
+      console.error("ADMIN DEPOSIT TX INSERT ERROR:", txError);
       if (txError.message.includes("account_number")) {
           delete transactionRow.account_number;
           const { data: retryTx, error: retryError } = await supabase.from("transactions").insert(transactionRow).select().single();
           if (retryError) return res.status(500).json({ success: false, message: "Unable to save deposit receipt: " + retryError.message });
+
           try { await supabase.from("notifications").insert({ user_id: userId, title: "Deposit Received", message: `${formatMoneyServer(depositAmount)} was deposited into your ${type} account by ${depositorName}. Ref: ${reference}`, type: "transaction" }); } catch (e) {}
+
           return res.status(201).json({ success: true, message: "Deposit recorded successfully", reference: reference, transaction: retryTx });
       }
       return res.status(500).json({ success: false, message: "Unable to save deposit receipt: " + txError.message, error: txError.message });
@@ -1716,6 +1744,89 @@ app.patch("/api/dashboard/budget", authenticate, async (req, res) => {
 });
 
 /* =====================================================
+   ADMIN — GLOBAL VERIFICATION CODES (IMF / TAX / COT)
+===================================================== */
+
+// GET current codes
+app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    const { data: rows, error } = await supabase
+      .from("verification_codes")
+      .select("*");
+
+    if (error) {
+      console.error("VERIFICATION CODES FETCH ERROR:", error);
+      return res.status(500).json({ success: false, message: "Unable to load verification codes", error: error.message });
+    }
+
+    const codes = { imf: { code: "", requireVerification: false }, tax: { code: "", requireVerification: false }, cot: { code: "", requireVerification: false } };
+
+    (rows || []).forEach(row => {
+      const key = String(row.code_type || row.type || "").toLowerCase();
+      if (codes[key]) {
+        codes[key] = {
+          code: row.code || "",
+          requireVerification: !!row.require_verification
+        };
+      }
+    });
+
+    return res.json({ success: true, codes });
+  } catch (error) {
+    console.error("VERIFICATION CODES GET EXCEPTION:", error);
+    return res.status(500).json({ success: false, message: "Unable to load verification codes" });
+  }
+});
+
+// POST / save codes
+app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
+  try {
+    const {
+      imf_code,
+      tax_code,
+      cot_code,
+      imf_require_verification,
+      tax_require_verification,
+      cot_require_verification
+    } = req.body || {};
+
+    if (!/^\d{6}$/.test(String(imf_code || ""))) {
+      return res.status(400).json({ success: false, message: "IMF code must be exactly 6 digits" });
+    }
+
+    const updates = [
+      { code_type: "imf", code: String(imf_code), require_verification: !!imf_require_verification },
+      { code_type: "tax", code: String(tax_code || ""), require_verification: !!tax_require_verification },
+      { code_type: "cot", code: String(cot_code || ""), require_verification: !!cot_require_verification }
+    ];
+
+    for (const u of updates) {
+      const { data: existing } = await supabase
+        .from("verification_codes")
+        .select("id")
+        .eq("code_type", u.code_type)
+        .maybeSingle();
+
+      if (existing) {
+        await supabase
+          .from("verification_codes")
+          .update({ code: u.code, require_verification: u.require_verification, updated_at: new Date().toISOString() })
+          .eq("id", existing.id);
+      } else {
+        await supabase
+          .from("verification_codes")
+          .insert({ code_type: u.code_type, code: u.code, require_verification: u.require_verification });
+      }
+    }
+
+    return res.json({ success: true, message: "Global verification codes saved" });
+  } catch (error) {
+    console.error("VERIFICATION CODES SAVE ERROR:", error);
+    return res.status(500).json({ success: false, message: "Unable to save verification codes", error: error.message });
+  }
+});
+
+/* =====================================================
    404 & ERROR HANDLER
 ===================================================== */
 
@@ -1734,5 +1845,5 @@ app.use((error, req, res, next) => {
 
 app.listen(PORT, async () => {
   await ensurePhotoBucket();
-  console.log(`West Money Bank API running on port ${PORT}`);
+  console.log(`${MAIL_BRAND} API running on port ${PORT}`);
 });
