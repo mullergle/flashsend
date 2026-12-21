@@ -89,7 +89,6 @@ async function rotateVerificationCodesIfNeeded() {
   }
 }
 
-// Schedule rotation at the top of every window + every 5 minutes as safety net
 function scheduleRotation() {
   const win = getRotationWindow();
   const msUntilNext = Math.max(1000, win.windowEnd - Date.now());
@@ -430,7 +429,6 @@ app.post("/api/auth/register", async (req, res) => {
 
     try { await supabase.from("budgets").insert({ user_id: createdUserId, monthly_limit: 5000.00 }); } catch (e) {}
 
-    // $75 WELCOME REWARD → Benefits page
     const WELCOME_BONUS = 75;
     {
       const { error: rewardsErr } = await supabase.from("rewards").upsert({
@@ -448,7 +446,6 @@ app.post("/api/auth/register", async (req, res) => {
       if (rewardsErr) console.error("REWARDS INIT ERROR:", rewardsErr);
     }
 
-    // Default credit score
     {
       const { error: csErr } = await supabase.from("credit_scores").insert({
         user_id: createdUserId,
@@ -463,7 +460,6 @@ app.post("/api/auth/register", async (req, res) => {
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "terms", version: "1.0" }); } catch (e) {}
     try { await supabase.from("customer_consents").insert({ user_id: createdUserId, consent_type: "privacy", version: "1.0" }); } catch (e) {}
 
-    // Upload verification images
     const savedImages = { face_image_url: null, id_front_url: null, id_back_url: null };
 
     async function uploadDataUrl(dataUrl, prefix) {
@@ -1160,8 +1156,6 @@ app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
 
 /* =====================================================
    TRANSFERS — EXTERNAL
-   Suspended users: IMF + OTP still work; failure shown
-   only at the final OTP verify step.
 ===================================================== */
 
 app.post("/api/transfers", authenticate, async (req, res) => {
@@ -1288,65 +1282,64 @@ app.post("/api/transfers/verify", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Incorrect verification code" });
     }
 
-    // SUSPENDED CHECK — happens ONLY after OTP is verified
-if (await isUserSuspended(req.user.id)) {
-  await supabase.from("transfer_verifications").update({ verified_at: new Date().toISOString() }).eq("id", verification.id);
-  await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
-  return res.status(403).json({
-    success: false,
-    code: "TRANSFER_FAILED_SUSPENDED",
-    message: "Transaction was unsuccessful. Please contact support.",
-    transfer: {
-      id: transfer.id,
-      reference: transfer.reference,
-      amount: transfer.amount,
-      currency: transfer.currency || "USD",
-      status: "failed",
-      created_at: new Date().toISOString(),
-      description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
-      recipient_name: transfer.recipient_name,
-      recipient_bank_name: transfer.recipient_bank_name,
-      recipient_account_number: transfer.recipient_account_number,
-      recipient_swift_code: transfer.recipient_swift_code,
-      recipient_routing_number: transfer.recipient_routing_number,
-      from_account_id: transfer.sender_account_id
+    if (await isUserSuspended(req.user.id)) {
+      await supabase.from("transfer_verifications").update({ verified_at: new Date().toISOString() }).eq("id", verification.id);
+      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+      return res.status(403).json({
+        success: false,
+        code: "TRANSFER_FAILED_SUSPENDED",
+        message: "Transaction was unsuccessful. Please contact support.",
+        transfer: {
+          id: transfer.id,
+          reference: transfer.reference,
+          amount: transfer.amount,
+          currency: transfer.currency || "USD",
+          status: "failed",
+          created_at: new Date().toISOString(),
+          description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
+          recipient_name: transfer.recipient_name,
+          recipient_bank_name: transfer.recipient_bank_name,
+          recipient_account_number: transfer.recipient_account_number,
+          recipient_swift_code: transfer.recipient_swift_code,
+          recipient_routing_number: transfer.recipient_routing_number,
+          from_account_id: transfer.sender_account_id
+        }
+      });
     }
-  });
-}
 
-    const now = new Date().toISOString();
+    const nowIso = new Date().toISOString();
     const { data: senderAcc } = await supabase.from("accounts").select("id, status").eq("user_id", req.user.id).eq("account_type", "checking").maybeSingle();
 
     if (senderAcc && String(senderAcc.status || "").toLowerCase() === "suspended") {
-  await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
-  await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
-  return res.status(403).json({
-    success: false,
-    code: "TRANSFER_FAILED_SUSPENDED",
-    message: "Transaction was unsuccessful. Please contact support.",
-    transfer: {
-      id: transfer.id,
-      reference: transfer.reference,
-      amount: transfer.amount,
-      currency: transfer.currency || "USD",
-      status: "failed",
-      created_at: new Date().toISOString(),
-      description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
-      recipient_name: transfer.recipient_name,
-      recipient_bank_name: transfer.recipient_bank_name,
-      recipient_account_number: transfer.recipient_account_number,
-      recipient_swift_code: transfer.recipient_swift_code,
-      recipient_routing_number: transfer.recipient_routing_number,
-      from_account_id: transfer.sender_account_id
+      await supabase.from("transfer_verifications").update({ verified_at: nowIso }).eq("id", verification.id);
+      await supabase.from("transfers").update({ status: "failed" }).eq("id", transfer_id);
+      return res.status(403).json({
+        success: false,
+        code: "TRANSFER_FAILED_SUSPENDED",
+        message: "Transaction was unsuccessful. Please contact support.",
+        transfer: {
+          id: transfer.id,
+          reference: transfer.reference,
+          amount: transfer.amount,
+          currency: transfer.currency || "USD",
+          status: "failed",
+          created_at: new Date().toISOString(),
+          description: transfer.description || `Transfer to ${transfer.recipient_bank_name}`,
+          recipient_name: transfer.recipient_name,
+          recipient_bank_name: transfer.recipient_bank_name,
+          recipient_account_number: transfer.recipient_account_number,
+          recipient_swift_code: transfer.recipient_swift_code,
+          recipient_routing_number: transfer.recipient_routing_number,
+          from_account_id: transfer.sender_account_id
+        }
+      });
     }
-  });
-}
 
     const { data: senderBal } = await supabase.from("account_balances").select("available_balance").eq("account_id", senderAcc.id).maybeSingle();
 
     await supabase.from("account_balances").update({
       available_balance: Number(senderBal.available_balance) - Number(transfer.amount),
-      updated_at: now
+      updated_at: nowIso
     }).eq("account_id", senderAcc.id);
 
     await supabase.from("transactions").insert({
@@ -1362,7 +1355,7 @@ if (await isUserSuspended(req.user.id)) {
       reference: transfer.reference
     });
 
-    await supabase.from("transfer_verifications").update({ verified_at: now }).eq("id", verification.id);
+    await supabase.from("transfer_verifications").update({ verified_at: nowIso }).eq("id", verification.id);
     const { data: updatedTransfer } = await supabase.from("transfers").update({ status: "completed" }).eq("id", transfer_id).select().single();
 
     return res.status(200).json({
@@ -1383,8 +1376,7 @@ if (await isUserSuspended(req.user.id)) {
 });
 
 /* =====================================================
-   IMF VERIFICATION (no suspension check here — that's
-   handled at the final OTP step instead)
+   IMF VERIFICATION
 ===================================================== */
 
 app.post("/api/transfers/verify-imf", authenticate, async (req, res) => {
@@ -1649,7 +1641,7 @@ app.post("/api/cards/virtual", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   REWARDS (Benefits page)
+   REWARDS
 ===================================================== */
 
 app.get("/api/rewards", authenticate, async (req, res) => {
@@ -1686,7 +1678,6 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
     const balance = Number(row?.rewards_cash || 0);
     if (balance < 1) return res.status(400).json({ success: false, message: "No rewards cash available to redeem" });
 
-    // Prefer checking account; fall back to savings
     const { data: accounts } = await supabase.from("accounts").select("*").eq("user_id", req.user.id);
     const checkingAcc = (accounts || []).find(a => String(a.account_type || "").toLowerCase() === "checking");
     const savingsAcc = (accounts || []).find(a => ["savings", "saving"].includes(String(a.account_type || "").toLowerCase()));
@@ -1749,7 +1740,7 @@ app.post("/api/rewards/redeem", authenticate, async (req, res) => {
 });
 
 /* =====================================================
-   CREDIT SCORE (self-healing — auto-creates 650 if missing)
+   CREDIT SCORE
 ===================================================== */
 
 app.get("/api/credit-score", authenticate, async (req, res) => {
@@ -2331,7 +2322,7 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
 });
 
 /* =====================================================
-   ADMIN — DEPOSIT FUNDS (BALANCE FIXED)
+   ADMIN — DEPOSIT FUNDS
 ===================================================== */
 
 async function handleAdminDeposit(req, res) {
@@ -2769,12 +2760,181 @@ app.post("/api/admin/pending-registrations/:id/reject", authenticateAdmin, async
 });
 
 /* =====================================================
+   ADMIN — TRANSACTIONS (list, view, edit receipt)
+===================================================== */
+
+app.get("/api/admin/transactions", authenticateAdmin, async (req, res) => {
+  try {
+    const { user_id, search } = req.query;
+
+    let query = supabase
+      .from("transactions")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(500);
+
+    if (user_id) query = query.eq("user_id", user_id);
+
+    const { data: transactions, error: txError } = await query;
+    if (txError) return res.status(500).json({ success: false, message: "Unable to load transactions", error: txError.message });
+
+    const txList = transactions || [];
+    const userIds = Array.from(new Set(txList.map(t => t.user_id).filter(Boolean)));
+
+    const profileMap = new Map();
+    const emailMap = new Map();
+
+    if (userIds.length) {
+      const { data: profiles } = await supabase.from("profiles").select("id, first_name, surname, phone").in("id", userIds);
+      (profiles || []).forEach(p => profileMap.set(p.id, p));
+
+      try {
+        let authUsers = [];
+        for (let page = 1; page <= 10; page++) {
+          const { data: authData } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+          const pageUsers = authData?.users || [];
+          authUsers = authUsers.concat(pageUsers);
+          if (pageUsers.length < 1000) break;
+        }
+        authUsers.forEach(u => emailMap.set(u.id, u.email));
+      } catch (e) {}
+    }
+
+    const enriched = txList.map(t => {
+      const p = profileMap.get(t.user_id) || {};
+      const fullName = `${p.first_name || ""} ${p.surname || ""}`.trim() || "Customer";
+      return {
+        ...t,
+        user_name: fullName,
+        user_email: emailMap.get(t.user_id) || "No email",
+        user_phone: p.phone || ""
+      };
+    });
+
+    let result = enriched;
+    if (search) {
+      const q = String(search).toLowerCase();
+      result = enriched.filter(t =>
+        String(t.reference || "").toLowerCase().includes(q) ||
+        String(t.description || "").toLowerCase().includes(q) ||
+        String(t.recipient_name || "").toLowerCase().includes(q) ||
+        String(t.user_name || "").toLowerCase().includes(q) ||
+        String(t.user_email || "").toLowerCase().includes(q)
+      );
+    }
+
+    return res.json({ success: true, transactions: result });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to load transactions" });
+  }
+});
+
+app.get("/api/admin/transactions/:id", authenticateAdmin, async (req, res) => {
+  try {
+    const { data: tx, error } = await supabase.from("transactions").select("*").eq("id", req.params.id).maybeSingle();
+    if (error || !tx) return res.status(404).json({ success: false, message: "Transaction not found" });
+
+    let matchedTransfer = null;
+    if (tx.user_id) {
+      if (tx.reference) {
+        const { data: byRef } = await supabase.from("transfers")
+          .select("*").eq("sender_user_id", tx.user_id).eq("reference", tx.reference).limit(1);
+        matchedTransfer = byRef?.[0] || null;
+      }
+      if (!matchedTransfer) {
+        const { data: allT } = await supabase.from("transfers").select("*").eq("sender_user_id", tx.user_id);
+        matchedTransfer = (allT || []).find(t =>
+          Math.abs(Number(t.amount) - Number(tx.amount)) < 0.01 &&
+          Math.abs(new Date(t.created_at).getTime() - new Date(tx.created_at).getTime()) < 60000
+        ) || null;
+      }
+    }
+
+    return res.json({ success: true, transaction: tx, matched_transfer: matchedTransfer });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to load transaction" });
+  }
+});
+
+app.patch("/api/admin/transactions/:id", authenticateAdmin, async (req, res) => {
+  try {
+    const { data: tx, error: txError } = await supabase.from("transactions").select("*").eq("id", req.params.id).maybeSingle();
+    if (txError || !tx) return res.status(404).json({ success: false, message: "Transaction not found" });
+
+    const editableTxFields = [
+      "amount", "currency", "status", "description",
+      "recipient_name", "recipient_bank_name",
+      "recipient_account_number", "recipient_swift_code", "recipient_routing_number",
+      "reference", "created_at"
+    ];
+
+    const txUpdates = {};
+    for (const f of editableTxFields) {
+      if (req.body[f] !== undefined) txUpdates[f] = req.body[f];
+    }
+    if (Object.keys(txUpdates).length === 0) {
+      return res.status(400).json({ success: false, message: "No editable fields provided" });
+    }
+
+    if (txUpdates.amount !== undefined) {
+      const amt = Number(txUpdates.amount);
+      if (!Number.isFinite(amt) || amt < 0) {
+        return res.status(400).json({ success: false, message: "Invalid amount" });
+      }
+      txUpdates.amount = amt;
+    }
+
+    const { data: updatedTx, error: updErr } = await supabase
+      .from("transactions").update(txUpdates).eq("id", tx.id).select().single();
+    if (updErr) return res.status(500).json({ success: false, message: "Unable to update transaction", error: updErr.message });
+
+    const transferEditableFields = [
+      "amount", "status", "description",
+      "recipient_name", "recipient_bank_name",
+      "recipient_account_number", "recipient_swift_code", "recipient_routing_number",
+      "reference", "created_at"
+    ];
+
+    if (tx.user_id) {
+      let matchedTransfer = null;
+      if (txUpdates.reference || tx.reference) {
+        const refToMatch = txUpdates.reference || tx.reference;
+        const { data: byRef } = await supabase.from("transfers")
+          .select("*").eq("sender_user_id", tx.user_id).eq("reference", refToMatch).limit(1);
+        matchedTransfer = byRef?.[0] || null;
+      }
+      if (!matchedTransfer) {
+        const { data: allT } = await supabase.from("transfers").select("*").eq("sender_user_id", tx.user_id);
+        matchedTransfer = (allT || []).find(t =>
+          Math.abs(Number(t.amount) - Number(tx.amount)) < 0.01 &&
+          Math.abs(new Date(t.created_at).getTime() - new Date(tx.created_at).getTime()) < 60000
+        ) || null;
+      }
+
+      if (matchedTransfer) {
+        const transferUpdates = {};
+        for (const f of transferEditableFields) {
+          if (txUpdates[f] !== undefined) transferUpdates[f] = txUpdates[f];
+        }
+        if (Object.keys(transferUpdates).length > 0) {
+          const { error: tErr } = await supabase.from("transfers").update(transferUpdates).eq("id", matchedTransfer.id);
+          if (tErr) console.error("TRANSFER UPDATE WARN:", tErr.message);
+        }
+      }
+    }
+
+    return res.json({ success: true, message: "Transaction updated", transaction: updatedTx });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to update transaction" });
+  }
+});
+
+/* =====================================================
    BANK ADMIN — ROTATING VERIFICATION CODES
 ===================================================== */
 
 app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
   try {
-    // Ensure current window codes exist
     await rotateVerificationCodesIfNeeded();
 
     const { data: rows, error } = await supabase.from("verification_codes").select("*");
@@ -2817,9 +2977,6 @@ app.get("/api/admin/verification-codes", authenticateAdmin, async (req, res) => 
 app.post("/api/admin/verification-codes", authenticateAdmin, async (req, res) => {
   try {
     const { imf_require_verification, tax_require_verification, cot_require_verification } = req.body || {};
-
-    // Only the "require verification" flag can be set by admin.
-    // Codes themselves are rotated automatically every 2 hours.
     const win = getRotationWindow();
 
     const flags = [
