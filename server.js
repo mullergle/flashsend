@@ -2886,8 +2886,10 @@ app.patch("/api/admin/transactions/:id", authenticateAdmin, async (req, res) => 
 
     const { data: updatedTx, error: updErr } = await supabase
       .from("transactions").update(txUpdates).eq("id", tx.id).select().single();
-    if (updErr) return res.status(500).json({ success: false, message: "Unable to update transaction", error: updErr.message });
-
+    if (updErr) {
+  console.error("TXN UPDATE ERROR:", updErr);
+  return res.status(500).json({ success: false, message: "Unable to update transaction: " + updErr.message, error: updErr.message });
+}
     const transferEditableFields = [
       "amount", "status", "description",
       "recipient_name", "recipient_bank_name",
