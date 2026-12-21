@@ -13,10 +13,10 @@ const CODE_EXPIRY = 10 * 60 * 1000;
 const SEND_TRANSFER_OTP_EMAIL = true;
 
 /* =====================================================
-   EMAIL CONFIG — blockvest.sbs
+   EMAIL CONFIG — iconbest.cfd
 ===================================================== */
 
-const MAIL_FROM = "Icon best veiw <noreply@blockvest.sbs>";
+const MAIL_FROM = "Icon best veiw <noreply@iconbestview.cfd>";
 const MAIL_BRAND = "Icon best veiw";
 
 /* =====================================================
