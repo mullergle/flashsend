@@ -1163,7 +1163,7 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
   }
 });
 
-app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
+
 
 app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   try {
