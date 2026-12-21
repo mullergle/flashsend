@@ -1125,24 +1125,26 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
       return res.status(400).json({ success: false, message: "Required beneficiary information is missing" });
     }
 
-    const { data, error } = await supabase.from("beneficiaries").insert({
-      user_id: req.user.id,
-      name: finalName,
-      account_name: finalName,
-      bank_name: String(bank_name).trim(),
-      account_number: String(account_number).trim(),
-      account_identifier: String(account_number).trim(),
-      swift_code: swift_code ? String(swift_code).trim().toUpperCase() : null,
-      routing_number: routing_number ? String(routing_number).trim() : null,
-      currency: currency || "USD"
-    }).select().single();
+    const cleanBank = String(bank_name).trim();
+    const cleanAccount = String(account_number).trim();
 
-    if (error) return res.status(400).json({ success: false, message: error.message });
-    return res.status(201).json({ success: true, message: "Beneficiary added", beneficiary: data });
-  } catch (error) {
-    return res.status(500).json({ success: false, message: "Unable to create beneficiary" });
-  }
-});
+    // Prevent duplicates for the same user (same bank + account number)
+    const { data: existing } = await supabase
+      .from("beneficiaries")
+      .select("id")
+      .eq("user_id", req.user.id)
+      .ilike("bank_name", cleanBank)
+      .eq("account_number", cleanAccount)
+      .limit(1);
+
+    if (existing && existing.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "This beneficiary already exists."
+      });
+    }
+
+    const { data, error } = await supabase.from("beneficiaries").insert({
 
 app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   try {
