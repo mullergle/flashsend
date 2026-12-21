@@ -1145,6 +1145,25 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
     }
 
     const { data, error } = await supabase.from("beneficiaries").insert({
+      user_id: req.user.id,
+      name: finalName,
+      account_name: finalName,
+      bank_name: cleanBank,
+      account_number: cleanAccount,
+      account_identifier: cleanAccount,
+      swift_code: swift_code ? String(swift_code).trim().toUpperCase() : null,
+      routing_number: routing_number ? String(routing_number).trim() : null,
+      currency: currency || "USD"
+    }).select().single();
+
+    if (error) return res.status(400).json({ success: false, message: error.message });
+    return res.status(201).json({ success: true, message: "Beneficiary added", beneficiary: data });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Unable to create beneficiary" });
+  }
+});
+
+app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
 
 app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   try {
