@@ -1163,8 +1163,6 @@ app.post("/api/beneficiaries", authenticate, async (req, res) => {
   }
 });
 
-
-
 app.delete("/api/beneficiaries/:id", authenticate, async (req, res) => {
   try {
     const { error } = await supabase.from("beneficiaries").delete().eq("id", req.params.id).eq("user_id", req.user.id);
@@ -2349,7 +2347,16 @@ app.post("/api/admin/users/:id/photo", authenticateAdmin, async (req, res) => {
 async function handleAdminDeposit(req, res) {
   try {
     const userId = req.params.id;
-    const { account_type, amount, depositor_name, description, note, reference: clientReference } = req.body || {};
+    const {
+      account_type,
+      amount,
+      depositor_name,
+      description,
+      note,
+      reference: clientReference,
+      transaction_date,
+      created_at
+    } = req.body || {};
 
     const type = String(account_type || "checking").trim().toLowerCase();
     const depositAmount = Number(amount);
@@ -2357,11 +2364,21 @@ async function handleAdminDeposit(req, res) {
     const cleanNote = String(note || "").trim();
     const cleanDescription = String(description || "").trim() || `Deposit from ${depositorName}`;
 
-    if (!["checking", "savings", "card"].includes(type)) return res.status(400).json({ success: false, message: "account_type must be checking, savings, or card" });
-    if (!Number.isFinite(depositAmount) || depositAmount <= 0) return res.status(400).json({ success: false, message: "Amount must be a number greater than zero" });
-    if (depositAmount > 100000000) return res.status(400).json({ success: false, message: "Amount is too large" });
-    if (depositorName.length < 2) return res.status(400).json({ success: false, message: "Depositor name is required (min 2 characters)" });
-    if (depositorName.length > 80) return res.status(400).json({ success: false, message: "Depositor name is too long (max 80 characters)" });
+    if (!["checking", "savings", "card"].includes(type)) {
+      return res.status(400).json({ success: false, message: "account_type must be checking, savings, or card" });
+    }
+    if (!Number.isFinite(depositAmount) || depositAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Amount must be a number greater than zero" });
+    }
+    if (depositAmount > 100000000) {
+      return res.status(400).json({ success: false, message: "Amount is too large" });
+    }
+    if (depositorName.length < 2) {
+      return res.status(400).json({ success: false, message: "Depositor name is required (min 2 characters)" });
+    }
+    if (depositorName.length > 80) {
+      return res.status(400).json({ success: false, message: "Depositor name is too long (max 80 characters)" });
+    }
 
     const { data: profile } = await supabase.from("profiles").select("id, is_admin").eq("id", userId).maybeSingle();
     if (!profile) return res.status(404).json({ success: false, message: "User not found" });
@@ -2405,12 +2422,30 @@ async function handleAdminDeposit(req, res) {
     }
 
     const reference = String(clientReference || "").trim() || generateReference("DEP");
+
+    const customDate = transaction_date || created_at;
+    let finalCreatedAt = nowIso;
+    if (customDate) {
+      const parsed = new Date(customDate);
+      if (!isNaN(parsed.getTime())) finalCreatedAt = parsed.toISOString();
+    }
+
     const transactionRow = {
-      user_id: userId, account_id: targetAccount.id, account_number: targetAccount.account_number,
-      amount: depositAmount, type: "Deposit", direction: "in",
-      description: cleanDescription, status: "completed", reference,
-      depositor_name: depositorName, note: cleanNote || null, account_type: type,
-      created_by: "admin", recipient_name: depositorName
+      user_id: userId,
+      account_id: targetAccount.id,
+      account_number: targetAccount.account_number,
+      amount: depositAmount,
+      type: "Deposit",
+      direction: "in",
+      description: cleanDescription,
+      status: "completed",
+      reference,
+      depositor_name: depositorName,
+      note: cleanNote || null,
+      account_type: type,
+      created_by: "admin",
+      recipient_name: depositorName,
+      created_at: finalCreatedAt
     };
 
     const { data: savedTransaction, error: txError } = await supabase.from("transactions").insert(transactionRow).select().single();
@@ -2908,9 +2943,10 @@ app.patch("/api/admin/transactions/:id", authenticateAdmin, async (req, res) => 
     const { data: updatedTx, error: updErr } = await supabase
       .from("transactions").update(txUpdates).eq("id", tx.id).select().single();
     if (updErr) {
-  console.error("TXN UPDATE ERROR:", updErr);
-  return res.status(500).json({ success: false, message: "Unable to update transaction: " + updErr.message, error: updErr.message });
-}
+      console.error("TXN UPDATE ERROR:", updErr);
+      return res.status(500).json({ success: false, message: "Unable to update transaction: " + updErr.message, error: updErr.message });
+    }
+
     const transferEditableFields = [
       "amount", "status", "description",
       "recipient_name", "recipient_bank_name",
